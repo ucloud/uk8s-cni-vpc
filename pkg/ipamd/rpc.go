@@ -16,6 +16,7 @@ package ipamd
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/ucloud/uk8s-cni-vpc/pkg/database"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
@@ -23,10 +24,101 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	v1 "k8s.io/api/core/v1"
 )
 
 func (s *ipamServer) Ping(ctx context.Context, req *rpc.PingRequest) (*rpc.PingResponse, error) {
 	return &rpc.PingResponse{}, nil
+}
+
+// addDedicatedUNIPodNetwork 为 Pod 分配一块独占 UNI，并在需要时绑定一个 EIP。
+func (s *ipamServer) addDedicatedUNIPodNetwork(p *v1.Pod, req *rpc.AddPodNetworkRequest, cfg *EIPCfg) (*rpc.AddPodNetworkResponse, error) {
+	podName := req.GetPodName()
+	podNS := req.GetPodNamespace()
+	netNS := req.GetNetns()
+	sandboxID := req.GetSandboxID()
+
+	if !s.supportUNI {
+		return &rpc.AddPodNetworkResponse{
+			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
+		}, status.Error(codes.FailedPrecondition, fmt.Sprintf(
+			"pod %s/%s requests a dedicated UNI, but instance %s does not support UNI", podNS, podName, s.hostId))
+	}
+
+	// kubelet 可能会重试 ADD，这里复用上次已经分配好的网络，而不是每次重试都新建 UNI/EIP。
+	if pn, err := s.networkDB.Get(database.PodKey(podName, podNS, sandboxID)); err == nil && pn != nil && pn.DedicatedUNI {
+		uni, dErr := s.uapiDescribeUNI(pn.InterfaceID)
+		switch {
+		case dErr != nil:
+			// UNI 已不存在（被之前的回滚或人工释放了），删除这条过期记录并重新分配。
+			ulog.Warnf("Recorded UNI %s of pod %s/%s no longer exists, assign a new one", pn.InterfaceID, podNS, podName)
+			_ = s.networkDB.Delete(database.PodKey(podName, podNS, sandboxID))
+		case linkInNetNSPath(netNS, uni.MacAddress):
+			// UNI 仍然存在，并且它的网卡已经在 Pod 的网络命名空间里了，直接复用。
+			ulog.Infof("Pod %s/%s already has dedicated UNI %s, reuse it", podNS, podName, pn.InterfaceID)
+			return &rpc.AddPodNetworkResponse{
+				Code:       rpc.CNIErrorCode_CNISuccess,
+				PodNetwork: pn,
+			}, nil
+		default:
+			// UNI 仍然存在，但它的网卡已经不在 Pod 的网络命名空间里了，用同一块 UNI 重新配置一遍。
+			ulog.Infof("Recorded UNI %s of pod %s/%s is not in its network namespace, set it up again",
+				pn.InterfaceID, podNS, podName)
+			cfg = &EIPCfg{
+				UNIId:     pn.InterfaceID,
+				EIPId:     pn.EIPID,
+				EnableEIP: pn.EIPID != "",
+			}
+		}
+	}
+
+	uni, eipID, err := s.setupDedicatedUNIForPod(p, netNS, cfg)
+	if err != nil {
+		ulog.Errorf("Setup dedicated UNI for pod %s/%s error: %v", podName, podNS, err)
+		return &rpc.AddPodNetworkResponse{
+			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
+		}, status.Error(codes.Internal, err.Error())
+	}
+	if len(uni.PrivateIpSet) == 0 {
+		ulog.Errorf("UNI %s of pod %s/%s has no private ip", uni.InterfaceId, podName, podNS)
+		s.rollBackUNI(string(p.UID), uni.InterfaceId)
+		return &rpc.AddPodNetworkResponse{
+			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
+		}, status.Error(codes.Internal, "UNI has no private ip")
+	}
+
+	pn := &rpc.PodNetwork{
+		PodName:      podName,
+		PodNS:        podNS,
+		PodUID:       string(p.UID),
+		SandboxID:    sandboxID,
+		NetNS:        netNS,
+		VPCIP:        uni.PrivateIpSet[0],
+		VPCID:        uni.VPCId,
+		SubnetID:     uni.SubnetId,
+		Gateway:      uni.Gateway,
+		Mask:         uni.Netmask,
+		MacAddress:   uni.MacAddress,
+		DedicatedUNI: true,
+		InterfaceID:  uni.InterfaceId,
+		CreateTime:   time.Now().Unix(),
+	}
+	if len(uni.EIPIdSet) > 0 {
+		pn.EIPID = uni.EIPIdSet[0]
+	} else if eipID != "" {
+		pn.EIPID = eipID
+	}
+
+	// 在返回之前先落库，这样即使本次 ADD 在之后失败，重试的 ADD 也能复用
+	// 同一块 UNI/EIP。
+	if err := s.networkDB.Put(database.PodKey(podName, podNS, sandboxID), pn); err != nil {
+		ulog.Errorf("Record pod network for %s/%s error: %v", podNS, podName, err)
+	}
+
+	return &rpc.AddPodNetworkResponse{
+		Code:       rpc.CNIErrorCode_CNISuccess,
+		PodNetwork: pn,
+	}, nil
 }
 
 func (s *ipamServer) AddPodNetwork(ctx context.Context, req *rpc.AddPodNetworkRequest) (*rpc.AddPodNetworkResponse, error) {
@@ -41,6 +133,16 @@ func (s *ipamServer) AddPodNetwork(ctx context.Context, req *rpc.AddPodNetworkRe
 		return &rpc.AddPodNetworkResponse{
 			Code: rpc.CNIErrorCode_CNIK8SAPIError,
 		}, status.Error(codes.Internal, err.Error())
+	}
+
+	// Pod 申请了独占 UNI（并可选地绑定一个 EIP）
+	// PodNetworking独立子网 的优先级高于独占 UNI
+	if need, cfg := PodNeedDedicatedUNI(p); need {
+		if s.podUsesPodNetworking(p) {
+			ulog.Infof("Pod %s/%s requests a dedicated UNI, but it uses podnetworking, ignore the UNI/EIP annotations", podNS, podName)
+		} else {
+			return s.addDedicatedUNIPodNetwork(p, req, cfg)
+		}
 	}
 
 	// Send InnerAddPodNetworkRequest to ipPoolWatermarkManager by golang channel
@@ -85,6 +187,23 @@ func (s *ipamServer) DelPodNetwork(ctx context.Context, req *rpc.DelPodNetworkRe
 	ulog.Infof("grpc: begin to recycle ip %s", req.GetPodNetwork().GetVPCIP())
 	pn := req.GetPodNetwork()
 	if pn == nil {
+		return &rpc.DelPodNetworkResponse{
+			Code: rpc.CNIErrorCode_CNISuccess,
+		}, nil
+	}
+
+	// Pod 独占一块 UNI，这里释放该 UNI（以及绑定在其上的 EIP），
+	// 而不是把 IP 归还到 IP 池。
+	if pn.DedicatedUNI {
+		err := s.tearDownDedicatedUNIForPod(pn)
+		if err != nil {
+			return &rpc.DelPodNetworkResponse{
+				Code: rpc.CNIErrorCode_CNIReleaseUNIFailure,
+			}, status.Error(codes.InvalidArgument, fmt.Sprintf("Cannot release UNI: %v", err))
+		}
+		if err = s.networkDB.Delete(database.PodKey(pn.PodName, pn.PodNS, pn.SandboxID)); err != nil {
+			ulog.Warnf("Delete pod network record of %s/%s error: %v", pn.PodNS, pn.PodName, err)
+		}
 		return &rpc.DelPodNetworkResponse{
 			Code: rpc.CNIErrorCode_CNISuccess,
 		}, nil

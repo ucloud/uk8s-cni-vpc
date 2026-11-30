@@ -23,12 +23,18 @@ import (
 	"unicode"
 
 	"github.com/cockroachdb/errors"
+	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/iputils"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 
 	"github.com/j-keck/arping"
 	"github.com/vishvananda/netlink"
+)
+
+const (
+	// metadataServiceIP 是元数据服务地址，Pod 不允许直接访问该地址。
+	metadataServiceIP = "100.80.80.80"
 )
 
 const (
@@ -499,9 +505,27 @@ func ensurePodMetadataBlocked() error {
 		shouldExist: true,
 		table:       "raw",
 		chain:       "PREROUTING",
-		rule:        []string{"-i", "ucni+", "-d", "100.80.80.80/32", "-j", "DROP"},
+		rule:        []string{"-i", "ucni+", "-d", metadataServiceIP + "/32", "-j", "DROP"},
 	}}
 	return updateIptablesRules(rules, ipt)
+}
+
+// ensureDedicatedUNIMetadataBlocked 在 Pod 的网络命名空间内屏蔽对元数据服务的访问。
+func ensureDedicatedUNIMetadataBlocked(netNS string) error {
+	return ns.WithNetNSPath(netNS, func(_ ns.NetNS) error {
+		ipt, err := iptables.NewWithProtocol(iptables.ProtocolIPv4)
+		if err != nil {
+			return errors.Wrap(err, "main.ensureDedicatedUNIMetadataBlocked open iptables")
+		}
+		rules := []iptablesRule{{
+			name:        "block pod metadata access on dedicated UNI",
+			shouldExist: true,
+			table:       "raw",
+			chain:       "OUTPUT",
+			rule:        []string{"-d", metadataServiceIP + "/32", "-j", "DROP"},
+		}}
+		return updateIptablesRules(rules, ipt)
+	})
 }
 
 func (m *iptablesRulesManager) buildSNATRules() ([]iptablesRule, error) {

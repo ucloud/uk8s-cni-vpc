@@ -35,9 +35,9 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	v1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 )
 
 const (
@@ -46,7 +46,7 @@ const (
 	storageFile        = "/opt/cni/networkbolt.db"
 
 	UAPIErrorIPNotExst       = 58221
-	DefaultPodNetworkingName = "default"
+	DefaultPodNetworkingName = ipamd.DefaultPodNetworkingName
 )
 
 type subnetAvailableIP struct {
@@ -64,7 +64,7 @@ func accessToPodNetworkDB(dbName, storageFile string) (database.Database[rpc.Pod
 	return database.NewBolt[rpc.PodNetwork](dbName, db)
 }
 
-func getPodNetworkingConfig(kubeClient *kubernetes.Clientset, podName, podNS string) (*podnetworkingv1beta1.PodNetworking, string, error) {
+func getPodNetworkingConfig(pod *v1.Pod) (*podnetworkingv1beta1.PodNetworking, string, error) {
 	ability, err := uapi.GetAbility()
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to get instance ability: %v", err)
@@ -74,10 +74,7 @@ func getPodNetworkingConfig(kubeClient *kubernetes.Clientset, podName, podNS str
 		return nil, "", nil
 	}
 
-	pod, err := kubeClient.CoreV1().Pods(podNS).Get(context.TODO(), podName, metav1.GetOptions{})
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to get pod %s in namespace %s: %v", podName, podNS, err)
-	}
+	podName, podNS := pod.Name, pod.Namespace
 	nodeName := pod.Spec.NodeName
 	disable := pod.Annotations[ipamd.AnnotationPodNetworkingDisable]
 	if disable == "true" {
@@ -133,9 +130,49 @@ func assignPodIp(podName, podNS, netNS, sandboxId string) (*podIPAssignment, err
 	if err != nil {
 		return nil, fmt.Errorf("failed to get node kube client: %v", err)
 	}
-	pnConfig, nodeName, err := getPodNetworkingConfig(kubeClient, podName, podNS)
+
+	// 申请了 UNI 设备的 Pod 会获得一块独占 UNI，该 UNI 会被移入它的网络命名空间，UNI 的主 IP 即作为 Pod IP。这条路径只能由 ipamd 完成，
+	// 因为 UNI/EIP 的生命周期由 ipamd 管理。
+	pod, err := kubeClient.CoreV1().Pods(podNS).Get(context.TODO(), podName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pod %s/%s: %v", podNS, podName, err)
+	}
+
+	pnConfig, nodeName, err := getPodNetworkingConfig(pod)
 	if err != nil {
 		return nil, err
+	}
+
+	// PodNetworking 的优先级高于独占 UNI：集群配置了独立子网（PodNetworking CR）时，
+	// 该 Pod 走 PodNetworking 的子网路径，忽略 UNI/EIP 注解。
+	needDedicatedUNI, _ := ipamd.PodNeedDedicatedUNI(pod)
+	if needDedicatedUNI && pnConfig != nil {
+		ulog.Warnf("Pod %s/%s requests a dedicated UNI, but it uses podnetworking, ignore the UNI/EIP annotations", podNS, podName)
+	}
+	if needDedicatedUNI && pnConfig == nil {
+		conn, err := grpc.Dial(IpamdServiceSocket,
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			return nil, fmt.Errorf("pod %s/%s requests a dedicated UNI, but ipamd is not available: %v", podNS, podName, err)
+		}
+		defer conn.Close()
+		c := rpc.NewCNIIpamClient(conn)
+		if !enabledIpamd(c) || !ipamdSupportMultiSubnet(c) {
+			return nil, fmt.Errorf("pod %s/%s requests a dedicated UNI, but ipamd is not ready", podNS, podName)
+		}
+		ip, err := allocateSecondaryIPFromIpamd(c, nil, podName, podNS, netNS, sandboxId)
+		if err != nil {
+			return nil, fmt.Errorf("failed to call ipamd: %v", err)
+		}
+		if !ip.DedicatedUNI {
+			// Pod 申请了独占 UNI，但当前运行的 ipamd 不支持（例如部署的是旧版本）。
+			// 此时直接报错，而不是悄悄给该 Pod 分配一个共享 IP。
+			return nil, fmt.Errorf("pod %s/%s requests a dedicated UNI, but ipamd does not support it, please upgrade ipamd", podNS, podName)
+		}
+		return &podIPAssignment{
+			network:   ip,
+			fromIPAMD: true,
+		}, nil
 	}
 
 	var natGWOutgoingEnabled bool
@@ -196,6 +233,13 @@ func releasePodIp(podName, podNS, sandboxId string, pn *rpc.PodNetwork) error {
 	conn, err := grpc.Dial(IpamdServiceSocket,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
+		// 无法连接 ipamd 的 gRPC unix domain socket。
+		// 如果该 Pod 独占 UNI，则把清理工作留给 ipamd 重装后处理，否则 UNI/EIP 可能
+		// 会泄漏，或者在 Pod 网络命名空间仍在使用它的时候被删除。
+		if pn.DedicatedUNI {
+			ulog.Warnf("ipamd is unavailable, leave the dedicated UNI %s of pod %s/%s to ipamd", pn.InterfaceID, podNS, podName)
+			return nil
+		}
 		return deallocateSecondaryIP(pn)
 	}
 	defer conn.Close()
@@ -203,6 +247,10 @@ func releasePodIp(podName, podNS, sandboxId string, pn *rpc.PodNetwork) error {
 	if enabledIpamd(c) && ipamdSupportMultiSubnet(c) {
 		return deallocateSecondaryIPFromIpamd(c, podName, podNS, sandboxId, pn)
 	} else {
+		if pn.DedicatedUNI {
+			ulog.Warnf("ipamd is not ready, leave the dedicated UNI %s of pod %s/%s to ipamd", pn.InterfaceID, podNS, podName)
+			return nil
+		}
 		return deallocateSecondaryIP(pn)
 	}
 }

@@ -112,6 +112,12 @@ func (s *ipamServer) doReconcile() {
 	// Do garbage clean
 	for _, kv := range orphans {
 		pn := kv.Value
+		if pn.DedicatedUNI && len(pn.InterfaceID) > 0 {
+			ulog.Infof("Start garbage clean for %s/%s, UID: %s, UNI: %s", pn.PodName, pn.PodNS, pn.PodUID, pn.InterfaceID)
+			if err = s.releaseUNI(pn.PodUID, pn.InterfaceID); err != nil {
+				ulog.Errorf("Do garbage clean for %s/%s error: %v", pn.PodName, pn.PodNS, err)
+			}
+		}
 		ulog.Infof("Delete local storage for orphan pod: %+v", pn)
 		err = s.networkDB.Delete(kv.Key)
 		if err != nil {

@@ -111,12 +111,14 @@ func (c *ApiClient) CreateCredential() (*auth.Credential, error) {
 }
 
 func LocalRegion() string {
-	meta, err := GetMeta()
-	if err != nil {
-		return meta.Region
-	} else {
-		return os.Getenv("UCLOUD_REGION_ID")
+	if region := os.Getenv("UCLOUD_REGION_ID"); len(region) > 0 {
+		return region
 	}
+	meta, err := GetMeta()
+	if err == nil && meta != nil {
+		return meta.Region
+	}
+	return ""
 }
 
 func NewClient() (*ApiClient, error) {
