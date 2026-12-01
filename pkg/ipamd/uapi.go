@@ -38,6 +38,9 @@ const (
 	UAPIErrorIPNotExst       = 58221
 	UAPIErrorSubnetNotEnough = 57000
 
+	// UAPIErrorUNIAlreadyAttached 58205表示该 UNI 已经挂载到目标实例上，可视为挂载成功。
+	UAPIErrorUNIAlreadyAttached = 58205
+
 	// ResourceTypeUNI 是将 EIP 绑定到 UNI 时使用的资源类型。
 	ResourceTypeUNI = "uni"
 )
@@ -447,14 +450,14 @@ func (s *ipamServer) uapiAttachUNI(uhostId, uniId string) error {
 	req.InterfaceId = ucloud.String(uniId)
 	req.InstanceId = ucloud.String(uhostId)
 	resp, err := cli.AttachNetworkInterface(req)
-	if err != nil {
-		return err
-	}
-	// 58205 表示该 UNI 已经挂载到目标实例上。
-	if resp.RetCode == 58205 {
+
+	if resp.RetCode == UAPIErrorUNIAlreadyAttached {
 		if uni, dErr := s.uapiDescribeUNI(uniId); dErr == nil && uni.AttachInstanceId == uhostId {
 			return nil
 		}
+	}
+	if err != nil {
+		return err
 	}
 	if resp.RetCode != 0 {
 		return fmt.Errorf("AttachNetworkInterface error %d: %s", resp.RetCode, resp.Message)
