@@ -155,6 +155,10 @@ func desiredNATGWOutgoingIPs(
 		if network == nil {
 			continue
 		}
+		// 独占 UNI 的 Pod 通过自己的 UNI 直接出网，不经过宿主机 veth
+		if network.DedicatedUNI {
+			continue
+		}
 
 		pod, exists := podsByName[types.NamespacedName{
 			Namespace: network.PodNS,

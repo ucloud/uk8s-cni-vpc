@@ -134,7 +134,7 @@ func cmdAdd(args *skel.CmdArgs) (retErr error) {
 	}
 
 	var masterInterface string
-	if strings.HasPrefix(pn.InterfaceID, "uni-") {
+	if !pn.DedicatedUNI && strings.HasPrefix(pn.InterfaceID, "uni-") {
 		link, err := iputils.GetLinkByMac(pn.MacAddress)
 		if err == nil {
 			masterInterface = link.Attrs().Name
@@ -172,22 +172,35 @@ func cmdAdd(args *skel.CmdArgs) (retErr error) {
 		}
 	}
 
-	natGWOutgoingIPAdded, natErr := syncNATGWOutgoingIP(pn.VPCIP, assignment.natGWOutgoingEnabled)
-	if natErr != nil {
-		natGWOutgoingIPAdded = false
-		ulog.Warnf(
-			"Sync NAT gateway outgoing state for IP %s failed, fallback to node SNAT: %+v",
-			pn.VPCIP,
-			natErr,
-		)
-	}
+	// 该 Pod 使用了专有 UNI，UNI 已经由 ipamd 移入 Pod 的网络命名空间，
+	// 因此无需创建 veth pair，也无需配置 NAT 网关出口（UNI 自身有到 VPC 网关的路由）。
+	if !pn.DedicatedUNI {
+		var natErr error
+		natGWOutgoingIPAdded, natErr = syncNATGWOutgoingIP(pn.VPCIP, assignment.natGWOutgoingEnabled)
+		if natErr != nil {
+			natGWOutgoingIPAdded = false
+			ulog.Warnf(
+				"Sync NAT gateway outgoing state for IP %s failed, fallback to node SNAT: %+v",
+				pn.VPCIP,
+				natErr,
+			)
+		}
 
-	// We need to setup vethpair to pod's network namespace
-	err = setupPodVethNetwork(podName, podNS, netNS, sandBoxId, masterInterface, pn, mtu)
-	if err != nil {
-		ulog.Errorf("Setup pod veth network error: %v", err)
-		rollbackReleaseIP()
-		return fmt.Errorf("failed to setup veth network: %v", err)
+		// We need to setup vethpair to pod's network namespace
+		err = setupPodVethNetwork(podName, podNS, netNS, sandBoxId, masterInterface, pn, mtu)
+		if err != nil {
+			ulog.Errorf("Setup pod veth network error: %v", err)
+			rollbackReleaseIP()
+			return fmt.Errorf("failed to setup veth network: %v", err)
+		}
+	} else {
+		// 独占 UNI 的 Pod 会直接访问元数据地址，节点级的 ucni+ 规则匹配不到，
+		// 因此需要在该 Pod 的命名空间内单独屏蔽。
+		if err = ensureDedicatedUNIMetadataBlocked(netNS); err != nil {
+			ulog.Errorf("Block metadata access inside pod netns error: %v", err)
+			rollbackReleaseIP()
+			return fmt.Errorf("failed to block metadata access: %v", err)
+		}
 	}
 
 	// ip_local_port_range
@@ -270,8 +283,11 @@ func cmdDel(args *skel.CmdArgs) error {
 		if err = deleteNATGWOutgoingIP(pn.VPCIP); err != nil {
 			ulog.Warnf("Delete NAT gateway outgoing IP %s error: %v", pn.VPCIP, err)
 		}
-		if err = cleanUpIPRoutePolicy(pn.VPCIP); err != nil {
-			return fmt.Errorf("fail to clean up ip rules: %v", err)
+		// ip rule 只会为共享 UNI 上的辅助 IP 添加，独占 UNI 的路由由 ipamd 自行配置。
+		if !pn.DedicatedUNI {
+			if err = cleanUpIPRoutePolicy(pn.VPCIP); err != nil {
+				return fmt.Errorf("fail to clean up ip rules: %v", err)
+			}
 		}
 		if err = releasePodIp(podName, podNS, sandBoxId, pn); err != nil {
 			return fmt.Errorf("failed to release pod ip %v, %v", pn.VPCIP, err)
@@ -287,28 +303,33 @@ func cmdDel(args *skel.CmdArgs) error {
 	}
 
 	ifname := os.Getenv("CNI_IFNAME")
-	if netNS != "" && ifname != "" {
-		// The container manager can delete the interface for us, but this is unreliable that
-		// sometimes the container manager will fail to delete the interface for various reasons.
-		// So we need to manually perform a cleanup here to avoid interface leaks.
-		err = ns.WithNetNSPath(netNS, func(_ ns.NetNS) error {
-			iface, err := netlink.LinkByName(ifname)
-			if err != nil {
-				// The interface might be deleted by container manager, we can skip
-				// deleting safely.
-				if _, ok := err.(netlink.LinkNotFoundError); ok {
+	// 对于独占 UNI 的 Pod，命名空间内的网卡就是 UNI 本身。它的生命周期（在 VPC 中
+	// detach + delete）由 ipamd 负责，因此这里不能删除该链路，否则 UNI 会在 ipamd
+	// 释放它之前就被销毁。
+	if pn == nil || !pn.DedicatedUNI {
+		if netNS != "" && ifname != "" {
+			// The container manager can delete the interface for us, but this is unreliable that
+			// sometimes the container manager will fail to delete the interface for various reasons.
+			// So we need to manually perform a cleanup here to avoid interface leaks.
+			err = ns.WithNetNSPath(netNS, func(_ ns.NetNS) error {
+				iface, err := netlink.LinkByName(ifname)
+				if err != nil {
+					// The interface might be deleted by container manager, we can skip
+					// deleting safely.
+					if _, ok := err.(netlink.LinkNotFoundError); ok {
+						return nil
+					}
+					return fmt.Errorf("failed to get netlink %s: %v", ifname, err)
+				}
+				err = netlink.LinkDel(iface)
+				if err != nil && err == ip.ErrLinkNotFound {
 					return nil
 				}
-				return fmt.Errorf("failed to get netlink %s: %v", ifname, err)
+				return err
+			})
+			if err != nil {
+				return fmt.Errorf("failed to delete interface %s in %s: %v", ifname, netNS, err)
 			}
-			err = netlink.LinkDel(iface)
-			if err != nil && err == ip.ErrLinkNotFound {
-				return nil
-			}
-			return err
-		})
-		if err != nil {
-			return fmt.Errorf("failed to delete interface %s in %s: %v", ifname, netNS, err)
 		}
 	}
 	return err

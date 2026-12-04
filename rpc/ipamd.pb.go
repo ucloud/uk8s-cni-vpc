@@ -871,7 +871,7 @@ type PodNetwork struct {
 	Gateway    string `protobuf:"bytes,9,opt,name=Gateway,proto3" json:"Gateway,omitempty"`
 	Mask       string `protobuf:"bytes,10,opt,name=Mask,proto3" json:"Mask,omitempty"`
 	MacAddress string `protobuf:"bytes,11,opt,name=MacAddress,proto3" json:"MacAddress,omitempty"`
-	// Deprecated: Pod now does not support bind EIP
+	// DedicatedUNI 表示该 Pod 独占一块 UNI，该 UNI 已被移入 Pod 的网络命名空间。
 	DedicatedUNI bool   `protobuf:"varint,12,opt,name=DedicatedUNI,proto3" json:"DedicatedUNI,omitempty"`
 	InterfaceID  string `protobuf:"bytes,13,opt,name=InterfaceID,proto3" json:"InterfaceID,omitempty"`
 	EIPID        string `protobuf:"bytes,14,opt,name=EIPID,proto3" json:"EIPID,omitempty"`

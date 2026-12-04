@@ -26,6 +26,7 @@ import (
 var (
 	meta     *metadata.Metadata
 	metaOnce sync.Once
+	metaMu   sync.RWMutex
 )
 
 func GetMeta() (*metadata.Metadata, error) {
@@ -38,8 +39,12 @@ func GetMeta() (*metadata.Metadata, error) {
 			ulog.Errorf("Get instance metadata error: %v", err)
 			return
 		}
+		metaMu.Lock()
 		meta = &md
+		metaMu.Unlock()
 	})
+	metaMu.RLock()
+	defer metaMu.RUnlock()
 	return meta, err
 }
 
@@ -51,8 +56,10 @@ func ReloadMeta() (*metadata.Metadata, error) {
 		ulog.Errorf("Reload instance metadata error: %v", err)
 		return nil, err
 	}
+	metaMu.Lock()
 	meta = &md
-	return meta, err
+	metaMu.Unlock()
+	return &md, nil
 }
 
 const (
