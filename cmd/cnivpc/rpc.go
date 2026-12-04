@@ -407,7 +407,7 @@ EXIT:
 		case <-timeout:
 			ulog.Warnf("Cannot load UNI %s info from metadata server, trying to delete", newUni.InterfaceId)
 			deleteNetworkInterface(vpccli, newUni.InterfaceId)
-			return nil, err
+			return nil, fmt.Errorf("timeout waiting for UNI %s to attach to instance %s",newUni.InterfaceId,instanceId)
 		}
 	}
 
