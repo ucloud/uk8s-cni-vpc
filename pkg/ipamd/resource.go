@@ -17,6 +17,8 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/ucloud/uk8s-cni-vpc/pkg/database"
@@ -27,37 +29,78 @@ import (
 	"github.com/ucloud/ucloud-sdk-go/ucloud/metadata"
 )
 
-// convert vCPU to uni limits according to
-// https://docs.ucloud.cn/vpc/guide/uni
+// uniLimitCacheTTL 是缓存 vCPU 转换结果的时长。主机改配（热升级）后元数据里的
+// CPU 核数会变化，缓存只用于避免设备插件每 5s 汇报一次时都去请求元数据。
+const uniLimitCacheTTL = 30 * time.Second
+
+var (
+	uniLimitMu          sync.Mutex
+	uniLimitCachedValue int
+	uniLimitExpireAt    time.Time
+)
+
+// GetNodeUNILimits 返回单节点可挂载的虚拟网卡总数（含主机默认网卡），
+// 结果按 vCPU 核数映射，并带短时缓存以便主机改配后自动刷新。
 func GetNodeUNILimits() int {
+	uniLimitMu.Lock()
+	defer uniLimitMu.Unlock()
+
+	now := time.Now()
+	if uniLimitCachedValue > 0 && now.Before(uniLimitExpireAt) {
+		return uniLimitCachedValue
+	}
+	uniLimitCachedValue = fetchNodeUNILimits()
+	uniLimitExpireAt = now.Add(uniLimitCacheTTL)
+	return uniLimitCachedValue
+}
+
+// fetchNodeUNILimits 从元数据服务读取最新的 vCPU 核数并转换成虚拟网卡上限。
+func fetchNodeUNILimits() int {
 	//	http://100.80.80.80/meta-data/v1/uhost/cpu
 	mdcli := metadata.NewClient()
 	cpu, err := mdcli.GetMetadata("/uhost/cpu")
 	if err != nil {
-		return 1
+		return vcpuToUNILimits(runtime.NumCPU())
 	}
-	cpuNo, err := strconv.Atoi(cpu)
-	if err != nil {
+	cpuNo, convErr := strconv.Atoi(strings.TrimSpace(cpu))
+	if convErr != nil || cpuNo <= 0 {
 		cpuNo = runtime.NumCPU()
 	}
-	if cpuNo > 64 {
+	return vcpuToUNILimits(cpuNo)
+}
+
+// vcpuToUNILimits 将 vCPU 核数映射为单节点虚拟网卡总数，规则见
+// https://docs.ucloud.cn/vpc/guide/uni
+func vcpuToUNILimits(cpuNo int) int {
+	switch {
+	case cpuNo > 64:
 		return 15
-	} else if cpuNo > 32 {
+	case cpuNo > 32:
 		return 12
-	} else if cpuNo > 8 {
+	case cpuNo > 8:
 		return 8
-	} else if cpuNo > 4 {
+	case cpuNo > 4:
 		return 4
-	} else if cpuNo > 2 {
+	case cpuNo > 2:
 		return 3
-	} else {
+	default:
 		return 2
 	}
 }
 
+// GetNodeUNICapacity 返回 device plugin 应申报给 kubelet 的 UNI 数量。
+// 主机默认网卡不能分配给 Pod，因此可独占的 UNI 数量为「虚拟网卡总数 - 1」。
+func GetNodeUNICapacity() int {
+	capacity := GetNodeUNILimits() - 1
+	if capacity < 0 {
+		return 0
+	}
+	return capacity
+}
+
 func startDevicePlugin() error {
-	// Init deviceplugin daemon for UNI
-	s := deviceplugin.NewUNIDevicePlugin(GetNodeUNILimits())
+	// 容量由 GetNodeUNICapacity 在每次 ListAndWatch时重新计算，主机改配后无需重启 ipamd。
+	s := deviceplugin.NewUNIDevicePlugin(GetNodeUNICapacity)
 	err := s.Serve(deviceplugin.ResourceName)
 	if err != nil {
 		return fmt.Errorf("failed to set deviceplugin on node, %v", err)

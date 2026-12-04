@@ -53,6 +53,25 @@ func newArpRequest(
 		tpa:   dstIP.To4()}
 }
 
+// newArpReply 构造一个 ARP 应答报文。用于发送免费 ARP 通告（announcement）：
+// 有些对端只根据 ARP 应答更新缓存，因此除免费 ARP 请求外还需再发一个应答。
+func newArpReply(
+	srcMac net.HardwareAddr,
+	srcIP net.IP,
+	dstMac net.HardwareAddr,
+	dstIP net.IP) arpDatagram {
+	return arpDatagram{
+		htype: uint16(1),
+		ptype: uint16(0x0800),
+		hlen:  uint8(6),
+		plen:  uint8(4),
+		oper:  uint16(responseOper),
+		sha:   srcMac,
+		spa:   srcIP.To4(),
+		tha:   dstMac,
+		tpa:   dstIP.To4()}
+}
+
 func (datagram arpDatagram) Marshal() []byte {
 	buf := new(bytes.Buffer)
 	binary.Write(buf, binary.BigEndian, datagram.htype)

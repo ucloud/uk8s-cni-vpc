@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/j-keck/arping"
 	"github.com/ucloud/ucloud-sdk-go/services/vpc"
+	uniarping "github.com/ucloud/uk8s-cni-vpc/pkg/arping"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/iputils"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
@@ -77,7 +77,7 @@ func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIP
 		if err != nil {
 			ulog.Errorf("Allocate UNI from unetwork service error: %v", err)
 			return nil, "", err
-		} 
+		}
 		created = true
 		// 把 UNI 写回注解
 		if err := s.setPodAnnotation(pod, map[string]string{AnnotationUNIID: uniID}); err != nil {
@@ -94,25 +94,44 @@ func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIP
 		return nil, "", err
 	}
 
-	eipID, err := s.ensureEIPForUNI(pod, cfg, uni.InterfaceId)
-	if err != nil {
-		ulog.Errorf("Ensure EIP for pod %s/%s in UNI %v error: %v", pod.Namespace, pod.Name, uni.InterfaceId, err)
-		if created {
-			s.rollBackUNI(string(pod.UID), uniID)
+	// 用户在注解中指定了已有的 UNI 时，该 UNI 上与 EIP 相关的一切都保持原样
+	userSpecifiedUNI := reusedUserSpecifiedUNI(pod, uni, created)
+
+	// 用户指定的 UNI 只保证 uni-id 注解存在，不改动其 EIP 相关的注解。
+	annotations := map[string]string{AnnotationUNIID: uni.InterfaceId}
+	var eipID string
+	if userSpecifiedUNI {
+		ulog.Infof("UNI %s of pod %s/%s is specified by user, skip all EIP operations", uni.InterfaceId, pod.Namespace, pod.Name)
+		if cfg.EnableEIP || cfg.EIPId != "" || cfg.EIPAddr != "" {
+			ulog.Warnf("Pod %s/%s specifies both uni-id and EIP annotations, ignore the EIP annotations and keep EIPs of UNI %s as they are",
+				pod.Namespace, pod.Name, uni.InterfaceId)
 		}
-		return nil, "", err
+	} else {
+		eipID, err = s.ensureEIPForUNI(pod, cfg, uni.InterfaceId)
+		if err != nil {
+			ulog.Errorf("Ensure EIP for pod %s/%s in UNI %v error: %v", pod.Namespace, pod.Name, uni.InterfaceId, err)
+			if created {
+				s.rollBackUNI(string(pod.UID), uniID)
+			}
+			return nil, "", err
+		}
+		if eipID != "" {
+			annotations[AnnotationEIPID] = eipID
+			if eipSet, err := s.uapiDescribeEIP(eipID); err == nil && len(eipSet.EIPAddr) > 0 {
+				annotations[AnnotationEIPAddr] = eipSet.EIPAddr[0].IP
+			}
+		}
 	}
 
 	uni, err = s.uapiDescribeUNI(uni.InterfaceId)
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot describe UNI %s after setting it up: %v", uniID, err)
 	}
-
-	annotations := map[string]string{AnnotationUNIID: uni.InterfaceId}
-	if eipID != "" {
-		annotations[AnnotationEIPID] = eipID
-		if eipSet, err := s.uapiDescribeEIP(eipID); err == nil && len(eipSet.EIPAddr) > 0 {
-			annotations[AnnotationEIPAddr] = eipSet.EIPAddr[0].IP
+	// 用户指定的 UNI 上如果绑定了 EIP，将它记录起来
+	if userSpecifiedUNI {
+		eipID = ""
+		if len(uni.EIPIdSet) > 0 {
+			eipID = uni.EIPIdSet[0]
 		}
 	}
 	if err := s.setPodAnnotation(pod, annotations); err != nil {
@@ -122,6 +141,14 @@ func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIP
 	ulog.Infof("Pod %s/%s, network namespace %s now has dedicated UNI %s, EIP %q",
 		pod.Namespace, pod.Name, netNS, uni.InterfaceId, eipID)
 	return uni, eipID, nil
+}
+
+// reusedUserSpecifiedUNI 判断本次 ADD 复用的 UNI 是否是用户在注解中指定的已有 UNI。
+func reusedUserSpecifiedUNI(pod *v1.Pod, uni *vpc.NetworkInterface, created bool) bool {
+	if created || uni == nil {
+		return false
+	}
+	return uni.Remark != getUNetRemark(string(pod.UID))
 }
 
 // ensureEIPForUNI 确保有一块 EIP 绑定在 UNI 上。当 Pod 不需要 EIP 时返回空字符串。
@@ -366,14 +393,26 @@ func configureUNIInPodNamespace(uni *vpc.NetworkInterface, link netlink.Link, sv
 		}
 	}
 
-	// 使用 UNI 的硬件地址发送免费 ARP
-	for i := 0; i <= 2; i++ {
-		_ = arping.GratuitousArpOverIfaceByName(net.ParseIP(uni.PrivateIpSet[0]), podInterfaceName)
-		if i != 2 {
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
+	// 使用 UNI 的硬件地址发送地址通告（免费 ARP 请求 + 应答）。
+	// UNI 的内网 IP 可能曾是其他节点上一块旧 UNI 的地址，其他云主机的 ARP 缓存
+	// 还指向旧 MAC；只发免费 ARP 请求时，部分主机不会更新缓存，因此额外发送应答。
+	announceUNIAddress(link.Attrs().Name, uni)
 	return nil
+}
+
+// announceUNIAddress 在 linkName 这张 UNI 网卡上通告其主 IP，促使同二层网络中
+// 其他主机更新该 IP 的 ARP 缓存。通告失败不影响 Pod 网络配置，只记录日志。
+func announceUNIAddress(linkName string, uni *vpc.NetworkInterface) {
+	if uni == nil || len(uni.PrivateIpSet) == 0 {
+		return
+	}
+	if err := uniarping.AnnounceAddress(net.ParseIP(uni.PrivateIpSet[0]), linkName); err != nil {
+		ulog.Warnf("Announce address %s of UNI %s on %s error: %v",
+			uni.PrivateIpSet[0], uni.InterfaceId, linkName, err)
+		return
+	}
+	ulog.Infof("Announced address %s of UNI %s on %s with mac %s",
+		uni.PrivateIpSet[0], uni.InterfaceId, linkName, uni.MacAddress)
 }
 
 // findLinkInNetNS 在指定网络命名空间中按 MAC 地址查找网卡。

@@ -55,12 +55,13 @@ var payModeMap map[string]string = map[string]string{
 }
 
 // getPayMode 将注解里的计费模式（如 traffic）转换为 UCloud API 使用的值
-// （如 Traffic）。无法识别时回退为按流量计费（Traffic）。
+// （如 Traffic）。未设置时回退为 API 的默认值 Bandwidth（带宽计费），
+// 与 cloudprovider-ucloud 保持一致。
 func getPayMode(paymode string) string {
 	if val, found := payModeMap[strings.ToLower(paymode)]; found {
 		return val
 	}
-	return "Traffic"
+	return "Bandwidth"
 }
 
 // chargeTypeMap 是注解里付费方式取值到 UCloud API 取值的映射，key 为小写。
@@ -560,24 +561,26 @@ func getUNIorEIPName(pod *v1.Pod) (name string) {
 
 // uapiAllocateEIP 为 Pod 新申请一块 EIP，并返回申请结果。
 func (s *ipamServer) uapiAllocateEIP(pod *v1.Pod, cfg *EIPCfg) (*unet.UnetAllocateEIPSet, error) {
+	payMode, chargeType, bandwidth, err := validateEIPBilling(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	cli, err := s.uapi.UNetClient()
 	if err != nil {
 		return nil, err
 	}
 
 	req := cli.NewAllocateEIPRequest()
-	req.Bandwidth = ucloud.Int(cfg.Bandwidth)
+	// 共享带宽模式下带宽必须为 0，由 validateEIPBilling 统一规范化。
+	req.Bandwidth = ucloud.Int(bandwidth)
 	req.Name = ucloud.String(getUNIorEIPName(pod))
 	req.OperatorName = ucloud.String(getRegionISP())
 	// 一个 Pod 只绑定一块 EIP，这里固定为 1，避免多申请的 EIP 无法绑定而泄漏。
 	req.Quantity = ucloud.Int(1)
-	if len(cfg.PayMode) > 0 {
-		req.PayMode = ucloud.String(getPayMode(cfg.PayMode))
-	}
-	if len(cfg.ChargeType) > 0 {
-		req.ChargeType = ucloud.String(getChargeType(cfg.ChargeType))
-	}
-	if len(cfg.ShareBandwidthId) > 0 {
+	req.PayMode = ucloud.String(payMode)
+	req.ChargeType = ucloud.String(chargeType)
+	if payMode == EIPPayModeShareBandwidth {
 		req.ShareBandwidthId = ucloud.String(cfg.ShareBandwidthId)
 	}
 

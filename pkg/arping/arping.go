@@ -154,6 +154,53 @@ func gratuitousArpOverIface(sock socket, srcIP net.IP, iface net.Interface) erro
 	return err
 }
 
+// announceArpOverIface 用指定的源 MAC/IP 在 iface 上广播一对免费 ARP 报文（请求 + 应答）
+func announceArpOverIface(srcMac net.HardwareAddr, srcIP net.IP, iface net.Interface) error {
+	if err := validateIP(srcIP); err != nil {
+		return err
+	}
+
+	sock, err := initialize(iface)
+	if err != nil {
+		return err
+	}
+	defer sock.deinitialize()
+
+	broadcastMac := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	// 广播地址作为目标，同时填充 tha，兼容只解析 tha 的实现。
+	if _, err = sock.send(newArpRequest(srcMac, srcIP, broadcastMac, srcIP)); err != nil {
+		return err
+	}
+	if _, err = sock.send(newArpReply(srcMac, srcIP, broadcastMac, srcIP)); err != nil {
+		return err
+	}
+	return nil
+}
+
+// AnnounceAddress 在 iface 上以该网卡的 MAC 和 IP 广播多轮地址通告，促使同二层网络中的其他云主机更新 ARP 缓存。
+func AnnounceAddress(ip net.IP, ifaceName string) error {
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return fmt.Errorf("cannot find interface %s: %w", ifaceName, err)
+	}
+	if err := validateIP(ip); err != nil {
+		return err
+	}
+	srcMac := iface.HardwareAddr
+	if len(srcMac) == 0 {
+		return fmt.Errorf("interface %s has no hardware address", ifaceName)
+	}
+	for i := 0; i < 3; i++ {
+		if err := announceArpOverIface(srcMac, ip, *iface); err != nil {
+			return err
+		}
+		if i != 2 {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
 func receiveGratuitousArpResponse(sock socket) (arpDatagram, error) {
 	datagram, _, err := sock.receive()
 	return datagram, err
