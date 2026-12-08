@@ -155,11 +155,6 @@ func desiredNATGWOutgoingIPs(
 		if network == nil {
 			continue
 		}
-		// 独占 UNI 的 Pod 通过自己的 UNI 直接出网，不经过宿主机 veth
-		if network.DedicatedUNI {
-			continue
-		}
-
 		pod, exists := podsByName[types.NamespacedName{
 			Namespace: network.PodNS,
 			Name:      network.PodName,
@@ -172,6 +167,24 @@ func desiredNATGWOutgoingIPs(
 				"Ignore stale Pod network record for %s/%s: recorded UID %s, current UID %s",
 				network.PodNS, network.PodName, network.PodUID, pod.UID,
 			)
+			continue
+		}
+		// 独占 UNI 的 Pod 是否走 NAT 网关只取决于是否绑定了 EIP
+		if network.DedicatedUNI {
+			if network.EIPID != "" {
+				continue
+			}
+			entry, err := natGWOutgoingIPSetEntry(network.VPCIP)
+			if err != nil {
+				ulog.Warnf(
+					"Ignore Pod network record for %s/%s during NAT gateway outgoing migration: %+v",
+					network.PodNS,
+					network.PodName,
+					err,
+				)
+				continue
+			}
+			desiredPodIPs.Insert(entry.IP.String())
 			continue
 		}
 		if pod.Annotations[ipamd.AnnotationPodNetworkingDisable] == "true" {

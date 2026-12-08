@@ -172,20 +172,26 @@ func cmdAdd(args *skel.CmdArgs) (retErr error) {
 		}
 	}
 
-	// 该 Pod 使用了专有 UNI，UNI 已经由 ipamd 移入 Pod 的网络命名空间，
-	// 因此无需创建 veth pair，也无需配置 NAT 网关出口（UNI 自身有到 VPC 网关的路由）。
-	if !pn.DedicatedUNI {
+	// 决定该 Pod 是否走 NAT 网关出口：
+	natGWOutgoingEnabled := assignment.natGWOutgoingEnabled
+	if pn.DedicatedUNI && pn.EIPID == "" {
+		natGWOutgoingEnabled = true
+	}
+	if natGWOutgoingEnabled {
 		var natErr error
-		natGWOutgoingIPAdded, natErr = syncNATGWOutgoingIP(pn.VPCIP, assignment.natGWOutgoingEnabled)
+		natGWOutgoingIPAdded, natErr = syncNATGWOutgoingIP(pn.VPCIP, natGWOutgoingEnabled)
 		if natErr != nil {
 			natGWOutgoingIPAdded = false
 			ulog.Warnf(
-				"Sync NAT gateway outgoing state for IP %s failed, fallback to node SNAT: %+v",
+				"Sync NAT gateway outgoing state for IP %s failed: %+v",
 				pn.VPCIP,
 				natErr,
 			)
 		}
+	}
 
+	// 该 Pod 使用了专有 UNI，UNI 已经由 ipamd 移入 Pod 的网络命名空间，因此无需创建 veth pair。
+	if !pn.DedicatedUNI {
 		// We need to setup vethpair to pod's network namespace
 		err = setupPodVethNetwork(podName, podNS, netNS, sandBoxId, masterInterface, pn, mtu)
 		if err != nil {

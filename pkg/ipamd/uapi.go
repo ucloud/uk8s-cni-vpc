@@ -73,12 +73,18 @@ var chargeTypeMap map[string]string = map[string]string{
 }
 
 // getChargeType 将注解里的付费方式（如 month）转换为 UCloud API 使用的值
-// （如 Month）。无法识别时回退为按月付费（Month）。
+// （如 Month）。无法识别时回退为按月付费（Month），与 cloudprovider-ucloud 保持一致。
 func getChargeType(chargeType string) string {
 	if val, found := chargeTypeMap[strings.ToLower(chargeType)]; found {
 		return val
 	}
 	return "Month"
+}
+
+// chargeTypeNeedsDuration 判断该付费方式是否需要指定购买时长（Quantity）。
+// 只有包月（Month）和包年（Year）按时长售卖，按时付费（Dynamic）不需要。
+func chargeTypeNeedsDuration(chargeType string) bool {
+	return chargeType == "Month" || chargeType == "Year"
 }
 
 // ispMap 是地域到 EIP 线路（OperatorName）的映射，未命中的地域由 getRegionISP 兜底。
@@ -553,7 +559,8 @@ func getUNIorEIPName(pod *v1.Pod) (name string) {
 	} else {
 		name = pod.Name + "." + pod.Namespace
 	}
-	if len(name) > 64 {
+	// UCloud 侧对 UNI/EIP 名称的上限是 63 个字符
+	if len(name) > 63 {
 		name = name[0:63]
 	}
 	return
@@ -576,10 +583,18 @@ func (s *ipamServer) uapiAllocateEIP(pod *v1.Pod, cfg *EIPCfg) (*unet.UnetAlloca
 	req.Bandwidth = ucloud.Int(bandwidth)
 	req.Name = ucloud.String(getUNIorEIPName(pod))
 	req.OperatorName = ucloud.String(getRegionISP())
-	// 一个 Pod 只绑定一块 EIP，这里固定为 1，避免多申请的 EIP 无法绑定而泄漏。
-	req.Quantity = ucloud.Int(1)
 	req.PayMode = ucloud.String(payMode)
 	req.ChargeType = ucloud.String(chargeType)
+	// Count 是申请的 EIP 数量，Quantity 是购买时长（仅包月/包年有效，默认 1）。
+	// 一个 Pod 只绑定一块 EIP，数量固定为 1，避免多申请的 EIP 无法绑定而泄漏。
+	req.Count = ucloud.Int(1)
+	if chargeTypeNeedsDuration(chargeType) {
+		quantity := cfg.Quantity
+		if quantity <= 0 {
+			quantity = 1
+		}
+		req.Quantity = ucloud.Int(quantity)
+	}
 	if payMode == EIPPayModeShareBandwidth {
 		req.ShareBandwidthId = ucloud.String(cfg.ShareBandwidthId)
 	}

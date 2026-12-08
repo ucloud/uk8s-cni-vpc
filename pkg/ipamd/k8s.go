@@ -56,6 +56,7 @@ const (
 	//   network.kubernetes.io/eip-paymode: traffic # 可选，创建 EIP 计费模式，traffic 或 bandwidth
 	//   network.kubernetes.io/eip-bandwidth: 2    # 可选，创建 EIP 带宽，单位 Mbps
 	//   network.kubernetes.io/eip-chargetype: month # 可选，创建 EIP 计费类型，month 或 dynamic
+	//   network.kubernetes.io/eip-quantity: 1      # 可选，创建 EIP 的购买时长（月/年），仅 month、year 生效，默认 1
 	//   network.kubernetes.io/firewall-id: firewall-xxx # 可选，新建 UNI 时绑定的防火墙 ID
 	//   network.kubernetes.io/sharebandwidth-id: sbw-xxx # 可选，UNI 所属共享带宽 ID
 	AnnotationPodNeedEIP       = "network.kubernetes.io/eip"
@@ -65,6 +66,7 @@ const (
 	AnnotationEIPPayMode       = "network.kubernetes.io/eip-paymode"
 	AnnotationEIPBandwidth     = "network.kubernetes.io/eip-bandwidth"
 	AnnotationEIPChargeType    = "network.kubernetes.io/eip-chargetype"
+	AnnotationEIPQuantity      = "network.kubernetes.io/eip-quantity"
 	AnnotationFirewallId       = "network.kubernetes.io/firewall-id"
 	AnnotationShareBandwidthId = "network.kubernetes.io/sharebandwidth-id"
 
@@ -86,7 +88,9 @@ type EIPCfg struct {
 
 	Bandwidth int
 	// BandwidthSet 表示 Bandwidth 来自注解，而不是默认值。
-	BandwidthSet     bool
+	BandwidthSet bool
+	// Quantity 是 EIP 的购买时长（月/年），仅包月、包年有效，默认 1。
+	Quantity         int
 	PayMode          string
 	ChargeType       string
 	FirewallId       string
@@ -328,6 +332,7 @@ func PodNeedDedicatedUNI(pod *v1.Pod) (bool, *EIPCfg) {
 		ShareBandwidthId: pod.Annotations[AnnotationShareBandwidthId],
 		FirewallId:       pod.Annotations[AnnotationFirewallId],
 		Bandwidth:        2,
+		Quantity:         1,
 	}
 	if len(pod.Annotations[AnnotationEIPBandwidth]) > 0 {
 		if bandwidth, err := strconv.Atoi(pod.Annotations[AnnotationEIPBandwidth]); err == nil && bandwidth > 0 {
@@ -335,6 +340,13 @@ func PodNeedDedicatedUNI(pod *v1.Pod) (bool, *EIPCfg) {
 			cfg.BandwidthSet = true
 		} else {
 			ulog.Warnf("Cannot parse annotation %s of pod %s/%s, %v", AnnotationEIPBandwidth, pod.Namespace, pod.Name, err)
+		}
+	}
+	if len(pod.Annotations[AnnotationEIPQuantity]) > 0 {
+		if quantity, err := strconv.Atoi(pod.Annotations[AnnotationEIPQuantity]); err == nil && quantity > 0 {
+			cfg.Quantity = quantity
+		} else {
+			ulog.Warnf("Cannot parse annotation %s of pod %s/%s, %v", AnnotationEIPQuantity, pod.Namespace, pod.Name, err)
 		}
 	}
 
