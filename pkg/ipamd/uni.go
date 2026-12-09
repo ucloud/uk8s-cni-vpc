@@ -21,7 +21,6 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/ucloud/ucloud-sdk-go/services/vpc"
-	uniarping "github.com/ucloud/uk8s-cni-vpc/pkg/arping"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/iputils"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
@@ -393,26 +392,7 @@ func configureUNIInPodNamespace(uni *vpc.NetworkInterface, link netlink.Link, sv
 		}
 	}
 
-	// 使用 UNI 的硬件地址发送地址通告（免费 ARP 请求 + 应答）。
-	// UNI 的内网 IP 可能曾是其他节点上一块旧 UNI 的地址，其他云主机的 ARP 缓存
-	// 还指向旧 MAC；只发免费 ARP 请求时，部分主机不会更新缓存，因此额外发送应答。
-	announceUNIAddress(link.Attrs().Name, uni)
 	return nil
-}
-
-// announceUNIAddress 在 linkName 这张 UNI 网卡上通告其主 IP，促使同二层网络中
-// 其他主机更新该 IP 的 ARP 缓存。通告失败不影响 Pod 网络配置，只记录日志。
-func announceUNIAddress(linkName string, uni *vpc.NetworkInterface) {
-	if uni == nil || len(uni.PrivateIpSet) == 0 {
-		return
-	}
-	if err := uniarping.AnnounceAddress(net.ParseIP(uni.PrivateIpSet[0]), linkName); err != nil {
-		ulog.Warnf("Announce address %s of UNI %s on %s error: %v",
-			uni.PrivateIpSet[0], uni.InterfaceId, linkName, err)
-		return
-	}
-	ulog.Infof("Announced address %s of UNI %s on %s with mac %s",
-		uni.PrivateIpSet[0], uni.InterfaceId, linkName, uni.MacAddress)
 }
 
 // findLinkInNetNS 在指定网络命名空间中按 MAC 地址查找网卡。
