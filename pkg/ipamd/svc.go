@@ -76,6 +76,13 @@ type ipamServer struct {
 
 	masterMacAddress string
 
+	// supportUNI 表示当前实例是否支持挂载 UNI。
+	supportUNI bool
+
+	// uniAssignLock 用于串行化通过 network.kubernetes.io/uni-id 注解指定 UNI 的分配过程，
+	// 避免两个 Pod 并发抢到同一块 UNI。
+	uniAssignLock sync.Mutex
+
 	assignLock sync.RWMutex
 
 	// The tcp address to listen
@@ -140,6 +147,7 @@ func Start() error {
 	if err != nil {
 		ulog.Fatalf("Get instance ability error: %v", err)
 	}
+	ipd.supportUNI = ability.SupportUNI
 	if ability.SupportUNI {
 		go func() {
 			err = startDevicePlugin()

@@ -42,15 +42,17 @@ var uniServerSockRegex = regexp.MustCompile("^.*" + "-uni.sock")
 type UNIDevicePlugin struct {
 	socket string
 	server *grpc.Server
-	count  int
-	stop   chan struct{}
+	// count 返回当前节点可申报的 UNI 数量。每次 ListAndWatch 都会重新调用，
+	// 这样主机改配（vCPU 变化）后无需重启 ipamd 即可刷新容量。
+	count func() int
+	stop  chan struct{}
 	sync.Locker
 }
 
 // NewUNIDevicePlugin returns an initialized UNIDevicePlugin
-func NewUNIDevicePlugin(count int) *UNIDevicePlugin {
+func NewUNIDevicePlugin(count func() int) *UNIDevicePlugin {
 	pluginEndpoint := fmt.Sprintf(serverSock, time.Now().Unix())
-	ulog.Infof("Start UNI DevicePlugin, UNI capacity is %d", count)
+	ulog.Infof("Start UNI DevicePlugin, UNI capacity is %d", count())
 	return &UNIDevicePlugin{
 		socket: pluginEndpoint,
 		count:  count,
@@ -151,23 +153,48 @@ func (m *UNIDevicePlugin) Register(request pluginapi.RegisterRequest) error {
 
 // ListAndWatch lists devices and update that list according to the health status
 func (m *UNIDevicePlugin) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin_ListAndWatchServer) error {
-	var devs []*pluginapi.Device
-	for i := 0; i < m.count; i++ {
-		devs = append(devs, &pluginapi.Device{ID: fmt.Sprintf("uni-%d", i), Health: pluginapi.Healthy})
+	known := make(map[string]struct{})
+	send := func() error {
+		count := m.count()
+		devs := make([]*pluginapi.Device, 0, count)
+		next := make(map[string]struct{}, count)
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("uni-%d", i)
+			devs = append(devs, &pluginapi.Device{ID: id, Health: pluginapi.Healthy})
+			next[id] = struct{}{}
+		}
+		if !sameDeviceSet(known, next) {
+			ulog.Infof("UNI device plugin capacity changed to %d", count)
+			known = next
+		}
+		return s.Send(&pluginapi.ListAndWatchResponse{Devices: devs})
 	}
-	s.Send(&pluginapi.ListAndWatchResponse{Devices: devs})
+	if err := send(); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(time.Second * 5)
 	for {
 		select {
 		case <-ticker.C:
-			err := s.Send(&pluginapi.ListAndWatchResponse{Devices: devs})
-			if err != nil {
+			if err := send(); err != nil {
 				ulog.Errorf("Send device informance error: %v", err)
 			}
 		case <-m.stop:
 			return nil
 		}
 	}
+}
+
+func sameDeviceSet(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id := range a {
+		if _, ok := b[id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Allocate which return list of devices.

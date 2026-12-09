@@ -93,7 +93,7 @@ message PodNetwork {
   string Gateway = 9;
   string Mask = 10;
   string MacAddress = 11;
-  // Deprecated: Pod now does not support bind EIP
+  // DedicatedUNI 表示该 Pod 独占一块 UNI，该 UNI 已被移入 Pod 的网络命名空间。
   bool DedicatedUNI = 12;
   string InterfaceID = 13;
   string EIPID = 14;
