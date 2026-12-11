@@ -15,6 +15,14 @@
 
 package v1beta1
 
+// UniClaimListerExpansion allows custom methods to be added to
+// UniClaimLister.
+type UniClaimListerExpansion interface{}
+
+// UniClaimNamespaceListerExpansion allows custom methods to be added to
+// UniClaimNamespaceLister.
+type UniClaimNamespaceListerExpansion interface{}
+
 // VpcIpClaimListerExpansion allows custom methods to be added to
 // VpcIpClaimLister.
 type VpcIpClaimListerExpansion interface{}

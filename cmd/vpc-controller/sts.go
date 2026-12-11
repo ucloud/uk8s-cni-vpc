@@ -48,12 +48,15 @@ type StsController struct {
 	updateQueue      workqueue.RateLimitingInterface
 	deleteQueue      workqueue.RateLimitingInterface
 	workerLoopPeriod time.Duration
+	// uniClaimEnabled 表示集群中已安装 UniClaim CRD，需要在缩容/删除时联动回收。
+	uniClaimEnabled bool
 }
 
-func NewStsController(stsInformer appsinformer.StatefulSetInformer, client clientset.Interface, vpcIpClaimclientset crdclientset.Interface) *StsController {
+func NewStsController(stsInformer appsinformer.StatefulSetInformer, client clientset.Interface, vpcIpClaimclientset crdclientset.Interface, uniClaimEnabled bool) *StsController {
 	sts := &StsController{
 		client:           client,
 		vipClient:        vpcIpClaimclientset,
+		uniClaimEnabled:  uniClaimEnabled,
 		updateQueue:      workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "statefulsets"),
 		deleteQueue:      workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "statefulsets"),
 		workerLoopPeriod: 10 * time.Millisecond,
@@ -62,13 +65,16 @@ func NewStsController(stsInformer appsinformer.StatefulSetInformer, client clien
 	stsInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		UpdateFunc: func(old, now interface{}) {
 			s := now.(*appsv1.StatefulSet)
-			if needHandleVpcIpClaim(s) {
+			if needHandleVpcIpClaim(s) || sts.uniClaimEnabled {
 				sts.updateQueue.AddAfter(s.Namespace+"/"+s.Name, 30*time.Second)
 			}
 		},
 		DeleteFunc: func(del interface{}) {
-			s := del.(*appsv1.StatefulSet)
-			if needHandleVpcIpClaim(s) {
+			s, ok := del.(*appsv1.StatefulSet)
+			if !ok {
+				return
+			}
+			if needHandleVpcIpClaim(s) || sts.uniClaimEnabled {
 				ulog.Infof("Sts %s/%s deleted", s.Namespace, s.Name)
 				sts.deleteQueue.Add(s)
 			}
@@ -114,16 +120,20 @@ func (c *StsController) worker() {
 }
 
 func (c *StsController) processUpdate() {
-	s, quit := c.updateQueue.Get()
+	item, quit := c.updateQueue.Get()
 	if quit {
 		ulog.Warnf("Empty updateQueue")
 		return
 	}
+	defer c.updateQueue.Done(item)
 
-	defer c.updateQueue.Forget(s)
-	if err := c.onStsUpdate(s.(string)); err == nil {
-		c.updateQueue.Done(s)
+	key := item.(string)
+	if err := c.onStsUpdate(key); err != nil {
+		ulog.Errorf("Reconcile statefulset %q error: %v", key, err)
+		c.updateQueue.AddRateLimited(item)
+		return
 	}
+	c.updateQueue.Forget(item)
 }
 
 func (c *StsController) onStsUpdate(key string) error {
@@ -171,20 +181,72 @@ func (c *StsController) onStsUpdate(key string) error {
 		}
 	}
 
+	if c.uniClaimEnabled {
+		if err := c.shrinkUniClaims(namespace, name, sts); err != nil {
+			ulog.Errorf("Handle uniclaims of sts %s/%s error: %v", namespace, name, err)
+			return err
+		}
+	}
+
+	return nil
+}
+
+// shrinkUniClaims 删除序号已经超过期望副本数的 UniClaim。是缩容还是事件顺序错乱，
+// 以 StatefulSet 的期望副本数为准，因此即使先看到 Pod 消失也不会误删。
+func (c *StsController) shrinkUniClaims(namespace, stsName string, sts *appsv1.StatefulSet) error {
+	claims, err := c.vipClient.VipcontrollerV1beta1().UniClaims(namespace).List(context.TODO(),
+		metav1.ListOptions{LabelSelector: fmt.Sprintf("%s=%s", v1beta1.UniClaimLabelOwnerStatefulSet, stsName)})
+	if err != nil {
+		return err
+	}
+
+	replicas := 1
+	if sts.Spec.Replicas != nil {
+		replicas = int(*sts.Spec.Replicas)
+	}
+
+	for i := range claims.Items {
+		claim := &claims.Items[i]
+		if !claim.DeletionTimestamp.IsZero() {
+			continue
+		}
+		idx, ok := uniClaimOrdinal(claim.Name)
+		if !ok || idx < replicas {
+			continue
+		}
+		// Pod 仍在运行时绝不删除 claim，交给 UniClaim controller 在 Pod 结束后处理。
+		// 若此前已发出删除（DeletionTimestamp 非空），controller 会按安全阀自动
+		// requeue，这里无需重复处理。
+		if pod, err := c.client.CoreV1().Pods(claim.Namespace).Get(context.TODO(), claim.Name, metav1.GetOptions{}); err == nil {
+			if !isPodTerminal(pod) {
+				continue
+			}
+		} else if !k8serr.IsNotFound(err) {
+			return err
+		}
+		ulog.Infof("Scale down: delete uniclaim %s/%s (ordinal %d >= replicas %d)", claim.Namespace, claim.Name, idx, replicas)
+		if err := c.vipClient.VipcontrollerV1beta1().UniClaims(claim.Namespace).Delete(context.TODO(), claim.Name, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
+			return err
+		}
+	}
 	return nil
 }
 
 func (c *StsController) processDelete() {
-	s, quit := c.deleteQueue.Get()
+	item, quit := c.deleteQueue.Get()
 	if quit {
 		ulog.Warnf("Empty deleteQueue")
 		return
 	}
-	defer c.deleteQueue.Forget(s)
-	sts := s.(*appsv1.StatefulSet)
-	if err := c.onStsDelete(sts); err == nil {
-		c.deleteQueue.Done(s)
+	defer c.deleteQueue.Done(item)
+
+	sts := item.(*appsv1.StatefulSet)
+	if err := c.onStsDelete(sts); err != nil {
+		ulog.Errorf("Handle statefulset %s/%s deletion error: %v", sts.Namespace, sts.Name, err)
+		c.deleteQueue.AddRateLimited(item)
+		return
 	}
+	c.deleteQueue.Forget(item)
 }
 
 func (c *StsController) onStsDelete(sts *appsv1.StatefulSet) error {
@@ -200,6 +262,34 @@ func (c *StsController) onStsDelete(sts *appsv1.StatefulSet) error {
 		c.markVPCIpClaimDetached(&(vipList.Items[idx]))
 	}
 
+	if c.uniClaimEnabled {
+		if err := c.deleteUniClaimsOfStatefulSet(sts.Namespace, sts.Name); err != nil {
+			ulog.Errorf("Delete uniclaims of sts %s/%s error: %v", sts.Namespace, sts.Name, err)
+			return err
+		}
+	}
+
+	return nil
+}
+
+// deleteUniClaimsOfStatefulSet 在 StatefulSet 被删除时删除其全部 UniClaim，
+// 由 UniClaim controller 的 finalizer 完成 VPC 资源的回收。
+func (c *StsController) deleteUniClaimsOfStatefulSet(namespace, stsName string) error {
+	claims, err := c.vipClient.VipcontrollerV1beta1().UniClaims(namespace).List(context.TODO(),
+		metav1.ListOptions{LabelSelector: fmt.Sprintf("%s=%s", v1beta1.UniClaimLabelOwnerStatefulSet, stsName)})
+	if err != nil {
+		return err
+	}
+	for i := range claims.Items {
+		claim := &claims.Items[i]
+		if !claim.DeletionTimestamp.IsZero() {
+			continue
+		}
+		ulog.Infof("StatefulSet %s/%s deleted, delete uniclaim %s/%s", namespace, stsName, claim.Namespace, claim.Name)
+		if err := c.vipClient.VipcontrollerV1beta1().UniClaims(claim.Namespace).Delete(context.TODO(), claim.Name, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
+			return err
+		}
+	}
 	return nil
 }
 

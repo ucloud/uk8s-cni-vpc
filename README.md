@@ -131,7 +131,7 @@ Requires your machine to have **Docker** and **Golang** to build cnivpc. Please 
 make cnivpc-bin     # Build cnivpc binary files only
 make cnivpc         # Build cnivpc binary files and docker image
 make ipamd          # Build ipamd binary file and docker image
-make vip-controller # Build vip-controller binary file and docker image
+make vpc-controller # Build vpc-controller binary file and docker image
 ```
 
 ### Release

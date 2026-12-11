@@ -15,6 +15,7 @@ package ipamd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,10 +46,35 @@ func (s *ipamServer) addDedicatedUNIPodNetwork(p *v1.Pod, req *rpc.AddPodNetwork
 			"pod %s/%s requests a dedicated UNI, but instance %s does not support UNI", podNS, podName, s.hostId))
 	}
 
+	// 由 UniClaim 托管的 STS Pod 会在 Pod 重建后复用同一块 UNI 与 EIP。
+	// claim 是资源的权威来源：当它记录的 UNI 与本地 bolt 记录不一致时，以 claim 为准。
+	claim, err := s.uniClaimForPod(p, cfg)
+	if err != nil {
+		ulog.Errorf("Get UniClaim for pod %s/%s error: %v", podNS, podName, err)
+		return &rpc.AddPodNetworkResponse{
+			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
+		}, status.Error(codes.Unavailable, err.Error())
+	}
+	claimInterfaceID := ""
+	if claim != nil {
+		// claim 记录的是 ipamd 分配过的 UNI；用户通过 uni-id 自备的 UNI 不会建 claim。
+		claimInterfaceID = claim.Status.InterfaceId
+		cfg.UNIId = claimInterfaceID
+		if claim.Status.EIPID != "" {
+			cfg.EIPId = claim.Status.EIPID
+			cfg.EnableEIP = true
+		}
+	}
+
 	// kubelet 可能会重试 ADD，这里复用上次已经分配好的网络，而不是每次重试都新建 UNI/EIP。
 	if pn, err := s.networkDB.Get(database.PodKey(podName, podNS, sandboxID)); err == nil && pn != nil && pn.DedicatedUNI {
+		stale := claim != nil && claimInterfaceID != "" && pn.InterfaceID != claimInterfaceID
 		uni, dErr := s.uapiDescribeUNI(pn.InterfaceID)
 		switch {
+		case stale:
+			ulog.Infof("Recorded UNI %s of pod %s/%s does not match UniClaim UNI %s, use the claim one",
+				pn.InterfaceID, podNS, podName, claimInterfaceID)
+			_ = s.networkDB.Delete(database.PodKey(podName, podNS, sandboxID))
 		case dErr != nil:
 			// UNI 已不存在（被之前的回滚或人工释放了），删除这条过期记录并重新分配。
 			ulog.Warnf("Recorded UNI %s of pod %s/%s no longer exists, assign a new one", pn.InterfaceID, podNS, podName)
@@ -69,19 +95,34 @@ func (s *ipamServer) addDedicatedUNIPodNetwork(p *v1.Pod, req *rpc.AddPodNetwork
 				EIPId:     pn.EIPID,
 				EnableEIP: pn.EIPID != "",
 			}
+			if claim != nil {
+				cfg.UNIId = claimInterfaceID
+				if claim.Status.EIPID != "" {
+					cfg.EIPId = claim.Status.EIPID
+					cfg.EnableEIP = true
+				}
+			}
 		}
 	}
 
-	uni, eipID, err := s.setupDedicatedUNIForPod(p, netNS, cfg)
+	uni, eipID, err := s.setupDedicatedUNIForPod(p, netNS, cfg, claim)
 	if err != nil {
 		ulog.Errorf("Setup dedicated UNI for pod %s/%s error: %v", podName, podNS, err)
+		if claim != nil {
+			s.markUniClaimError(claim, err)
+		}
+		code := codes.Internal
+		if errors.Is(err, errUniClaimBusy) {
+			// UNI 仍被另一个 Pod 实例占用，返回可重试错误，绝不能改分配一块新的 UNI。
+			code = codes.Unavailable
+		}
 		return &rpc.AddPodNetworkResponse{
 			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
-		}, status.Error(codes.Internal, err.Error())
+		}, status.Error(code, err.Error())
 	}
 	if len(uni.PrivateIpSet) == 0 {
 		ulog.Errorf("UNI %s of pod %s/%s has no private ip", uni.InterfaceId, podName, podNS)
-		s.rollBackUNI(string(p.UID), uni.InterfaceId)
+		s.rollBackUNI(cfg.RemarkIDForPod(p), uni.InterfaceId)
 		return &rpc.AddPodNetworkResponse{
 			Code: rpc.CNIErrorCode_CNIAllocateUNIFailure,
 		}, status.Error(codes.Internal, "UNI has no private ip")

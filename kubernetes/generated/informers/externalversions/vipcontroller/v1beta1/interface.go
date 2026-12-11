@@ -21,6 +21,8 @@ import (
 
 // Interface provides access to all the informers in this group version.
 type Interface interface {
+	// UniClaims returns a UniClaimInformer.
+	UniClaims() UniClaimInformer
 	// VpcIpClaims returns a VpcIpClaimInformer.
 	VpcIpClaims() VpcIpClaimInformer
 }
@@ -34,6 +36,11 @@ type version struct {
 // New returns a new Interface.
 func New(f internalinterfaces.SharedInformerFactory, namespace string, tweakListOptions internalinterfaces.TweakListOptionsFunc) Interface {
 	return &version{factory: f, namespace: namespace, tweakListOptions: tweakListOptions}
+}
+
+// UniClaims returns a UniClaimInformer.
+func (v *version) UniClaims() UniClaimInformer {
+	return &uniClaimInformer{factory: v.factory, namespace: v.namespace, tweakListOptions: v.tweakListOptions}
 }
 
 // VpcIpClaims returns a VpcIpClaimInformer.
