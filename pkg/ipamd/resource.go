@@ -156,9 +156,23 @@ func (s *ipamServer) doReconcile() {
 	for _, kv := range orphans {
 		pn := kv.Value
 		if pn.DedicatedUNI && len(pn.InterfaceID) > 0 {
-			ulog.Infof("Start garbage clean for %s/%s, UID: %s, UNI: %s", pn.PodName, pn.PodNS, pn.PodUID, pn.InterfaceID)
-			if err = s.releaseUNI(pn.PodUID, pn.InterfaceID); err != nil {
-				ulog.Errorf("Do garbage clean for %s/%s error: %v", pn.PodName, pn.PodNS, err)
+			// 由 UniClaim 托管的 UNI 需要保留给同名 Pod 重建时复用，不在这里释放。
+			backed, cErr := s.uniClaimBacksInterface(pn.PodNS, pn.PodName, pn.InterfaceID)
+			if cErr != nil {
+				// 无法确认时保守跳过，既不做销毁也不删除本地记录，等待下一轮重试。
+				ulog.Errorf("Cannot verify UniClaim for orphan pod %s/%s UNI %s: %v", pn.PodName, pn.PodNS, pn.InterfaceID, cErr)
+				continue
+			}
+			if backed {
+				ulog.Infof("Preserve UNI %s of orphan pod %s/%s for its UniClaim", pn.InterfaceID, pn.PodName, pn.PodNS)
+				if _, dErr := s.markUniClaimDetached(pn); dErr != nil {
+					ulog.Warnf("Mark UniClaim of %s/%s detached error: %v", pn.PodName, pn.PodNS, dErr)
+				}
+			} else {
+				ulog.Infof("Start garbage clean for %s/%s, UID: %s, UNI: %s", pn.PodName, pn.PodNS, pn.PodUID, pn.InterfaceID)
+				if err = s.releaseUNI(pn.PodUID, pn.InterfaceID); err != nil {
+					ulog.Errorf("Do garbage clean for %s/%s error: %v", pn.PodName, pn.PodNS, err)
+				}
 			}
 		}
 		ulog.Infof("Delete local storage for orphan pod: %+v", pn)
