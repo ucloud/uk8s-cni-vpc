@@ -359,24 +359,29 @@ func (c *UniClaimController) releaseClaim(claim *v1beta1.UniClaim) error {
 	}
 
 	ownRemark := c.vpc.Remark(string(claim.UID))
+	// 只删除 ipamd 创建的 UNI；用户自备的 UNI 仅解除挂载。
+	uniOwnedByIpamd := claim.Status.Owned || uni.Remark == ownRemark
 	for _, eipID := range uni.EIPIdSet {
-		release := eipID == claim.Status.EIPID
-		if !release {
-			eip, dErr := c.vpc.DescribeEIP(eipID)
-			if errors.Is(dErr, vpcres.ErrResourceNotFound) {
-				continue
-			}
-			if dErr != nil {
-				return dErr
-			}
-			release = eip.Remark == ownRemark
-		}
-		if !release {
-			// 用户自己管理的 EIP，保持绑定关系。
+		eip, dErr := c.vpc.DescribeEIP(eipID)
+		if errors.Is(dErr, vpcres.ErrResourceNotFound) {
 			continue
 		}
+		if dErr != nil {
+			return dErr
+		}
+		unbind, release := classifyClaimEIP(eip.Remark, ownRemark, uniOwnedByIpamd)
+		if !unbind {
+			// 用户自备 UNI 上的 EIP 完全由用户管理，保持绑定关系。
+			continue
+		}
+		// UNI 即将被删除，其上绑定的 EIP 必须先解绑，否则会滞留在已删除的 UNI 上。
 		if err := c.vpc.UnbindEIP(eipID, uni.InterfaceId, vpcres.ResourceTypeUNI); err != nil {
 			return err
+		}
+		if !release {
+			ulog.Infof("EIP %s of uniclaim %s/%s was not created by ipamd, unbind and keep it",
+				eipID, claim.Namespace, claim.Name)
+			continue
 		}
 		if err := c.vpc.ReleaseEIP(eipID); err != nil {
 			return err
@@ -389,14 +394,26 @@ func (c *UniClaimController) releaseClaim(claim *v1beta1.UniClaim) error {
 		}
 	}
 
-	// 只删除 ipamd 创建的 UNI；用户自备的 UNI 仅解除挂载。
-	if claim.Status.Owned || uni.Remark == ownRemark {
+	if uniOwnedByIpamd {
 		if err := c.vpc.DeleteUNI(uni.InterfaceId); err != nil {
 			return err
 		}
 	}
 
 	return c.removeUniClaimFinalizer(claim)
+}
+
+// classifyClaimEIP 决定 claim 回收时对一块绑定在 UNI 上的 EIP 该做什么。
+func classifyClaimEIP(eipRemark, ownRemark string, uniOwnedByIpamd bool) (unbind, release bool) {
+	if eipRemark == ownRemark {
+		return true, true
+	}
+	// 用户自备的 EIP：只有当它所在的 UNI 会被删除时才需要解绑，
+	// 否则整个资源保持着用户期望的绑定关系。
+	if uniOwnedByIpamd {
+		return true, false
+	}
+	return false, false
 }
 
 // patchStatus 在冲突重试中修改 claim 的 status。
