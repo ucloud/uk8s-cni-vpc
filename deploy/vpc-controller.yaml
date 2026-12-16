@@ -73,7 +73,7 @@ spec:
       priorityClassName: system-node-critical
       containers:
         - name: vpc-controller
-          image: uhub.service.ucloud.cn/uk8s/vpc-controller:1.2.0
+          image: uhub.service.ucloud.cn/uk8s/vpc-controller:2.0.9
           args:
             - "--static-ip-gc-interval=1h"
           resources:
