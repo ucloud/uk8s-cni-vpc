@@ -13,8 +13,8 @@ on:
         type: boolean
         default: true
 
-      build-vip-controller:
-        description: 'Build vip-controller'
+      build-vpc-controller:
+        description: 'Build vpc-controller'
         type: boolean
         default: true
 
@@ -51,6 +51,6 @@ jobs:
       if: ${{ inputs.build-ipamd }}
       run: IMAGE_TAG="${{ inputs.image-tag }}" make ipamd
 
-    - name: Build vip-controller
-      if: ${{ inputs.build-vip-controller }}
-      run: IMAGE_TAG="${{ inputs.image-tag }}" make vip-controller
+    - name: Build vpc-controller
+      if: ${{ inputs.build-vpc-controller }}
+      run: IMAGE_TAG="${{ inputs.image-tag }}" make vpc-controller

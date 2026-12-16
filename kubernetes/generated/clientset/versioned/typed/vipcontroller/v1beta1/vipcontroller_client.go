@@ -23,12 +23,17 @@ import (
 
 type VipcontrollerV1beta1Interface interface {
 	RESTClient() rest.Interface
+	UniClaimsGetter
 	VpcIpClaimsGetter
 }
 
 // VipcontrollerV1beta1Client is used to interact with features provided by the vipcontroller.uk8s.com group.
 type VipcontrollerV1beta1Client struct {
 	restClient rest.Interface
+}
+
+func (c *VipcontrollerV1beta1Client) UniClaims(namespace string) UniClaimInterface {
+	return newUniClaims(c, namespace)
 }
 
 func (c *VipcontrollerV1beta1Client) VpcIpClaims(namespace string) VpcIpClaimInterface {

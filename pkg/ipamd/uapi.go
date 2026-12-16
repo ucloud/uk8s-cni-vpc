@@ -30,6 +30,7 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/pkg/iputils"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/uapi"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
+	"github.com/ucloud/uk8s-cni-vpc/pkg/vpcres"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 	v1 "k8s.io/api/core/v1"
 )
@@ -38,11 +39,8 @@ const (
 	UAPIErrorIPNotExst       = 58221
 	UAPIErrorSubnetNotEnough = 57000
 
-	// UAPIErrorUNIAlreadyAttached 58205表示该 UNI 已经挂载到目标实例上，可视为挂载成功。
-	UAPIErrorUNIAlreadyAttached = 58205
-
 	// ResourceTypeUNI 是将 EIP 绑定到 UNI 时使用的资源类型。
-	ResourceTypeUNI = "uni"
+	ResourceTypeUNI = vpcres.ResourceTypeUNI
 )
 
 var ErrOutOfIP = errors.New("vpc out of ip")
@@ -401,7 +399,7 @@ func (s *ipamServer) uapiCreateUNI(pod *v1.Pod, cfg *EIPCfg) (string, error) {
 	req.VPCId = ucloud.String(s.uapi.VPCID())
 	req.Name = ucloud.String(getUNIorEIPName(pod))
 	req.SubnetId = ucloud.String(s.uapi.SubnetID())
-	req.Remark = ucloud.String(getUNetRemark(string(pod.UID)))
+	req.Remark = ucloud.String(getUNetRemark(cfg.RemarkIDForPod(pod)))
 	// 目前 UNI 只支持绑定防火墙，暂不支持安全组。
 	if len(cfg.FirewallId) > 0 {
 		firewall, err := s.uapiDescribeFirewall(cfg.FirewallId)
@@ -428,106 +426,33 @@ func (s *ipamServer) uapiCreateUNI(pod *v1.Pod, cfg *EIPCfg) (string, error) {
 
 // uapiDescribeUNI 按 ID 查询 UNI 的详细信息，包括它的主 IP、子网、网关、MAC 地址、挂载的实例以及已绑定的 EIP 列表
 func (s *ipamServer) uapiDescribeUNI(uniId string) (*vpc.NetworkInterface, error) {
-	cli, err := s.uapi.VPCClient()
-	if err != nil {
-		return nil, err
-	}
-
-	req := cli.NewDescribeNetworkInterfaceRequest()
-	req.InterfaceId = []string{uniId}
-	resp, err := cli.DescribeNetworkInterface(req)
-	if err != nil {
-		ulog.Errorf("DescribeNetworkInterface %s error: %v, request id %s", uniId, err, resp.GetRequestUUID())
-		return nil, err
-	}
-	if len(resp.NetworkInterfaceSet) == 0 {
-		return nil, fmt.Errorf("UNI %s not found", uniId)
-	}
-	return &(resp.NetworkInterfaceSet[0]), nil
+	return s.vpcres.DescribeUNI(uniId)
 }
 
 // uapiAttachUNI 将 UNI 挂载到指定实例（UHost）上，挂载后网卡会以异步方式出现在宿主机网络命名空间中。
 func (s *ipamServer) uapiAttachUNI(uhostId, uniId string) error {
-	cli, err := s.uapi.VPCClient()
-	if err != nil {
-		return err
-	}
-
-	req := cli.NewAttachNetworkInterfaceRequest()
-	req.InterfaceId = ucloud.String(uniId)
-	req.InstanceId = ucloud.String(uhostId)
-	resp, err := cli.AttachNetworkInterface(req)
-
-	if resp.RetCode == UAPIErrorUNIAlreadyAttached {
-		if uni, dErr := s.uapiDescribeUNI(uniId); dErr == nil && uni.AttachInstanceId == uhostId {
-			return nil
-		}
-	}
-	if err != nil {
-		return err
-	}
-	if resp.RetCode != 0 {
-		return fmt.Errorf("AttachNetworkInterface error %d: %s", resp.RetCode, resp.Message)
-	}
-	return nil
+	return s.vpcres.AttachUNI(uhostId, uniId)
 }
 
 // uapiDetachUNI 将 UNI 从指定实例上卸载，Pod 删除时释放 UNI。
 func (s *ipamServer) uapiDetachUNI(uhostId, uniId string) error {
-	cli, err := s.uapi.VPCClient()
-	if err != nil {
-		return err
-	}
-
-	req := cli.NewDetachNetworkInterfaceRequest()
-	req.InstanceId = ucloud.String(uhostId)
-	req.InterfaceId = ucloud.String(uniId)
-	_, err = cli.DetachNetworkInterface(req)
-
-	return err
+	return s.vpcres.DetachUNI(uhostId, uniId)
 }
 
 // uapiDeleteUNI 彻底删除一块 UNI 资源。只有由 ipamd 为该 Pod 创建的 UNI 才会走到这里，用户自备的 UNI 在 Pod 删除时只会被卸载而不会删除。
 func (s *ipamServer) uapiDeleteUNI(uniId string) error {
-	cli, err := s.uapi.VPCClient()
-	if err != nil {
-		return err
-	}
-
-	req := cli.NewDeleteNetworkInterfaceRequest()
-	req.InterfaceId = ucloud.String(uniId)
-	_, err = cli.DeleteNetworkInterface(req)
-	return err
+	return s.vpcres.DeleteUNI(uniId)
 }
 
-// getUNetRemark 生成写入 UNI/EIP 备注（Remark）的标识。
+// getUNetRemark 生成写入 UNI/EIP 备注（Remark）的标识，格式为「集群 ID-uid」。
+// 实现放在 pkg/vpcres，便于 vpc-controller 使用同一份规则。
 func getUNetRemark(uid string) string {
-	if len(os.Getenv("UCLOUD_UK8S_CLUSTER_ID")) > 0 {
-		return os.Getenv("UCLOUD_UK8S_CLUSTER_ID") + "-" + uid
-	} else {
-		return uid
-	}
+	return vpcres.RemarkFor(os.Getenv("UCLOUD_UK8S_CLUSTER_ID"), uid)
 }
 
 // uapiDescribeEIP 按 EIP ID 查询 EIP 详情（地址、状态、已绑定的资源、备注等）。
 func (s *ipamServer) uapiDescribeEIP(eipId string) (*unet.UnetEIPSet, error) {
-	cli, err := s.uapi.UNetClient()
-	if err != nil {
-		return nil, err
-	}
-
-	req := cli.NewDescribeEIPRequest()
-	req.EIPIds = []string{eipId}
-	req.Limit = ucloud.Int(1)
-	req.Offset = ucloud.Int(0)
-	resp, err := cli.DescribeEIP(req)
-	if err != nil {
-		return nil, err
-	}
-	if len(resp.EIPSet) == 0 {
-		return nil, fmt.Errorf("EIP for %s not found", eipId)
-	}
-	return &(resp.EIPSet[0]), nil
+	return s.vpcres.DescribeEIP(eipId)
 }
 
 // uapiDescribeEIPByAddr 按公网地址查询 EIP。当地址不属于任何 EIP 时返回错误。
@@ -599,7 +524,7 @@ func (s *ipamServer) uapiAllocateEIP(pod *v1.Pod, cfg *EIPCfg) (*unet.UnetAlloca
 		req.ShareBandwidthId = ucloud.String(cfg.ShareBandwidthId)
 	}
 
-	req.Remark = ucloud.String(getUNetRemark(string(pod.UID)))
+	req.Remark = ucloud.String(getUNetRemark(cfg.RemarkIDForPod(pod)))
 
 	resp, err := cli.AllocateEIP(req)
 	if err != nil {
@@ -615,15 +540,7 @@ func (s *ipamServer) uapiAllocateEIP(pod *v1.Pod, cfg *EIPCfg) (*unet.UnetAlloca
 
 // uapiReleaseEIP 释放一块 EIP 资源（会停止计费）
 func (s *ipamServer) uapiReleaseEIP(eipId string) error {
-	cli, err := s.uapi.UNetClient()
-	if err != nil {
-		return err
-	}
-
-	req := cli.NewReleaseEIPRequest()
-	req.EIPId = ucloud.String(eipId)
-	_, err = cli.ReleaseEIP(req)
-	return err
+	return s.vpcres.ReleaseEIP(eipId)
 }
 
 // uapiBindEIPForUNI 将 EIP 绑定到指定 UNI 上。
@@ -673,17 +590,7 @@ func (s *ipamServer) uapiBindEIPForUNI(eipId, resId string) error {
 
 // uapiUnbindEIP 将 EIP 从资源上解绑，使其变为可用状态（仍保留，不释放）。
 func (s *ipamServer) uapiUnbindEIP(eipId, resId, resType string) error {
-	cli, err := s.uapi.UNetClient()
-	if err != nil {
-		return err
-	}
-
-	req := cli.NewUnBindEIPRequest()
-	req.EIPId = ucloud.String(eipId)
-	req.ResourceType = ucloud.String(resType)
-	req.ResourceId = ucloud.String(resId)
-	_, err = cli.UnBindEIP(req)
-	return err
+	return s.vpcres.UnbindEIP(eipId, resId, resType)
 }
 
 func (s *ipamServer) uapiListUK8SCluster() (*uk8s.ClusterSet, error) {

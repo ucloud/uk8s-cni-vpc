@@ -1,0 +1,240 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vpc-controller
+  namespace: kube-system
+  labels:
+    app: "vpc-controller"
+---
+kind: ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vpc-controller
+  labels:
+    app: "vpc-controller"
+rules:
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "delete"]
+- apiGroups: ["apps"]
+  resources: ["statefulsets"]
+  verbs: ["list", "watch", "get"]
+- apiGroups: ["vpc.uk8s.ucloud.cn"]
+  resources: ["vpcipclaims"]
+  verbs: ["watch","get","update","list","delete"]
+- apiGroups: ["vpc.uk8s.ucloud.cn"]
+  resources: ["uniclaims"]
+  verbs: ["watch","get","update","list","delete","patch"]
+- apiGroups: ["vpc.uk8s.ucloud.cn"]
+  resources: ["uniclaims/status"]
+  verbs: ["get","update","patch"]
+- apiGroups: ["vpc.uk8s.ucloud.cn"]
+  resources: ["uniclaims/finalizers"]
+  verbs: ["update"]
+---
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: vpc-controller
+  labels:
+    app: "vpc-controller"
+subjects:
+  - kind: ServiceAccount
+    name: vpc-controller
+    namespace: kube-system
+roleRef:
+  kind: ClusterRole
+  name: vpc-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vpc-controller
+  namespace: kube-system
+  labels:
+    app: "vpc-controller"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: "vpc-controller"
+  template:
+    metadata:
+      labels:
+         app: "vpc-controller"
+    spec:
+      serviceAccount: vpc-controller
+      hostNetwork: true
+      hostPID: true
+      priorityClassName: system-node-critical
+      containers:
+        - name: vpc-controller
+          image: uhub.service.ucloud.cn/uk8s/vpc-controller:1.2.0
+          args:
+            - "--static-ip-gc-interval=1h"
+          resources:
+            limits:
+              cpu: 200m
+              memory: 512Mi
+            requests:
+              cpu: 200m
+              memory: 512Mi
+          securityContext:
+            privileged: true
+          imagePullPolicy: "Always"
+          envFrom:
+          - configMapRef:
+              name: uk8sconfig
+          volumeMounts:
+            - name: user-config
+              mountPath: /etc/uk8s/
+            - name: host-data
+              mountPath: /etc/kubernetes
+              readOnly: true
+      volumes:
+        - name: user-config
+          configMap:
+            name: uk8sconfig
+        - name: host-data
+          hostPath:
+            path: /etc/kubernetes
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vpcipclaims.vpc.uk8s.ucloud.cn
+spec:
+  group: vpc.uk8s.ucloud.cn
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                subnetId:
+                  type: string
+                vpcId:
+                  type: string
+                ip:
+                  type: string
+                mask:
+                  type: string
+                gateway:
+                  type: string
+            status:
+              type: object
+              properties:
+                attached:
+                  type: boolean
+                lastDetachtime:
+                  type: string
+                releaseTime:
+                  type: string
+                sandboxId:
+                  type: string
+                mac:
+                  type: string
+                zone:
+                  type: string
+  scope: Namespaced
+  names:
+    plural: vpcipclaims
+    singular: vpcipclaim
+    kind: VpcIpClaim
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: uniclaims.vpc.uk8s.ucloud.cn
+spec:
+  group: vpc.uk8s.ucloud.cn
+  scope: Namespaced
+  names:
+    plural: uniclaims
+    singular: uniclaim
+    kind: UniClaim
+    shortNames:
+      - unic
+  versions:
+    - name: v1beta1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Interface
+          type: string
+          jsonPath: .status.interfaceId
+        - name: EIP
+          type: string
+          jsonPath: .status.eipAddr
+        - name: Node
+          type: string
+          jsonPath: .status.nodeName
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                ownerStatefulSet:
+                  type: string
+            status:
+              type: object
+              properties:
+                interfaceId:
+                  type: string
+                mac:
+                  type: string
+                privateIp:
+                  type: string
+                subnetId:
+                  type: string
+                vpcId:
+                  type: string
+                gateway:
+                  type: string
+                mask:
+                  type: string
+                eipId:
+                  type: string
+                eipAddr:
+                  type: string
+                owned:
+                  type: boolean
+                nodeName:
+                  type: string
+                uhostId:
+                  type: string
+                attachedPodUID:
+                  type: string
+                phase:
+                  type: string
+                  enum:
+                    - Pending
+                    - Attached
+                    - Detached
+                attachedAt:
+                  type: string
+                  format: date-time
+                detachedAt:
+                  type: string
+                  format: date-time
+                lastError:
+                  type: string

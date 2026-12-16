@@ -18,11 +18,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"github.com/ucloud/uk8s-cni-vpc/pkg/deviceplugin"
+	"github.com/ucloud/uk8s-cni-vpc/pkg/unicfg"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 
 	v1 "k8s.io/api/core/v1"
@@ -50,52 +49,37 @@ const (
 	// 需要独占 UNI（以及绑定在该 UNI 上的 EIP）的 Pod，通过以下注解进行配置：
 	//
 	//   network.kubernetes.io/eip: "true"       # 申请独占 UNI，并在其上绑定一个 EIP
-	//   network.kubernetes.io/uni-id: uni-xxx   # 可选，复用已存在的 UNI。指定后不再额外处理 EIP
-	//   network.kubernetes.io/eip-id: eip-xxx   # 可选，绑定已存在的 EIP。与 uni-id 同时设置时忽略
-	//   network.kubernetes.io/eip-addr: 192.168.0.1 # 可选，按地址绑定已存在的 EIP。如果不存在则去创建。与 uni-id 同时设置时忽略
+	//   network.kubernetes.io/uni-id: uni-xxx   # 可选，复用已存在的 UNI。UNI 不是 ipamd 为此 Pod 创建的时候，
+	//                                           # 忽略以下 EIP 注解，UNI 上已有的 EIP 保持不变
+	//   network.kubernetes.io/eip-id: eip-xxx   # 可选，绑定已存在的 EIP
+	//   network.kubernetes.io/eip-addr: 1.2.3.4 # 可选，按地址绑定已存在的 EIP。如果不存在则去创建
 	//   network.kubernetes.io/eip-paymode: traffic # 可选，创建 EIP 计费模式，traffic 或 bandwidth
 	//   network.kubernetes.io/eip-bandwidth: 2    # 可选，创建 EIP 带宽，单位 Mbps
 	//   network.kubernetes.io/eip-chargetype: month # 可选，创建 EIP 计费类型，month 或 dynamic
 	//   network.kubernetes.io/eip-quantity: 1      # 可选，创建 EIP 的购买时长（月/年），仅 month、year 生效，默认 1
 	//   network.kubernetes.io/firewall-id: firewall-xxx # 可选，新建 UNI 时绑定的防火墙 ID
 	//   network.kubernetes.io/sharebandwidth-id: sbw-xxx # 可选，UNI 所属共享带宽 ID
-	AnnotationPodNeedEIP       = "network.kubernetes.io/eip"
-	AnnotationEIPID            = "network.kubernetes.io/eip-id"
-	AnnotationEIPAddr          = "network.kubernetes.io/eip-addr"
-	AnnotationUNIID            = "network.kubernetes.io/uni-id"
-	AnnotationEIPPayMode       = "network.kubernetes.io/eip-paymode"
-	AnnotationEIPBandwidth     = "network.kubernetes.io/eip-bandwidth"
-	AnnotationEIPChargeType    = "network.kubernetes.io/eip-chargetype"
-	AnnotationEIPQuantity      = "network.kubernetes.io/eip-quantity"
-	AnnotationFirewallId       = "network.kubernetes.io/firewall-id"
-	AnnotationShareBandwidthId = "network.kubernetes.io/sharebandwidth-id"
+
+	AnnotationPodNeedEIP       = unicfg.AnnotationPodNeedEIP
+	AnnotationEIPID            = unicfg.AnnotationEIPID
+	AnnotationEIPAddr          = unicfg.AnnotationEIPAddr
+	AnnotationUNIID            = unicfg.AnnotationUNIID
+	AnnotationEIPPayMode       = unicfg.AnnotationEIPPayMode
+	AnnotationEIPBandwidth     = unicfg.AnnotationEIPBandwidth
+	AnnotationEIPChargeType    = unicfg.AnnotationEIPChargeType
+	AnnotationEIPQuantity      = unicfg.AnnotationEIPQuantity
+	AnnotationFirewallId       = unicfg.AnnotationFirewallId
+	AnnotationShareBandwidthId = unicfg.AnnotationShareBandwidthId
+	AnnotationUNIClaim         = unicfg.AnnotationUNIClaim
 
 	//解决calico policy 在使用了postStart情况下规则无法及时下发的问题 https://github.com/projectcalico/calico/issues/3499
 	//annotaion 见calico项目 https://github.com/projectcalico/calico/blob/79b442a53adb7d7f1fd62927d9322daf87dce9de/libcalico-go/lib/backend/k8s/conversion/constants.go
 	//用户想使用该特性，必须要在启动参数设置calicoPolicyFlag=true
-	AnnotationCalicoPolicyPodIP = "cni.projectcalico.org/podIP"
+	AnnotationCalicoPolicyPodIP = unicfg.AnnotationCalicoPolicyPodIP
 )
 
-type EIPCfg struct {
-	// UNIId 是 Pod 指定的 UNI，为空表示由 ipamd 新建一块。
-	UNIId string
-	// EIPId 是 Pod 指定的 EIP，优先级高于 EIPAddr。
-	EIPId string
-	// EIPAddr 是 Pod 指定的 EIP 地址。
-	EIPAddr string
-	// EnableEIP 表示 Pod 是否需要在其 UNI 上绑定 EIP。
-	EnableEIP bool
-
-	Bandwidth int
-	// BandwidthSet 表示 Bandwidth 来自注解，而不是默认值。
-	BandwidthSet bool
-	// Quantity 是 EIP 的购买时长（月/年），仅包月、包年有效，默认 1。
-	Quantity         int
-	PayMode          string
-	ChargeType       string
-	FirewallId       string
-	ShareBandwidthId string
-}
+// EIPCfg 是独占 UNI 及其上 EIP 的配置，定义在 pkg/unicfg。
+type EIPCfg = unicfg.EIPCfg
 
 // EIP 计费模式的取值（与 UCloud AllocateEIP 的 PayMode 参数一致）。
 const (
@@ -248,22 +232,6 @@ func (s *ipamServer) getPod(podName, podNS string) (*v1.Pod, error) {
 	return pod, nil
 }
 
-// podRequestUNIDevice 检查 Pod 是否有容器申请了 UNI 的 device plugin 资源，即 `ucloud.cn/uni`。
-func podRequestUNIDevice(pod *v1.Pod) bool {
-	containers := make([]v1.Container, 0, len(pod.Spec.Containers)+len(pod.Spec.InitContainers))
-	containers = append(containers, pod.Spec.Containers...)
-	containers = append(containers, pod.Spec.InitContainers...)
-	for _, c := range containers {
-		if _, ok := c.Resources.Limits[deviceplugin.ResourceName]; ok {
-			return true
-		}
-		if _, ok := c.Resources.Requests[deviceplugin.ResourceName]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 // podPodNetworkingName 返回该 Pod 实际生效的 PodNetworking 名称，
 // 未通过注解指定时回退到默认名称。返回空字符串表示 Pod 关闭了 PodNetworking。
 // 判定与 CNI 侧 getPodNetworkingConfig 保持一致。
@@ -304,53 +272,8 @@ func (s *ipamServer) podUsesPodNetworking(pod *v1.Pod) bool {
 
 // PodNeedDedicatedUNI 判断该 Pod 是否应被分配一块独占 UNI，而不是在节点的主网卡上分配辅助 IP。
 func PodNeedDedicatedUNI(pod *v1.Pod) (bool, *EIPCfg) {
-	needEIP := false
-	if val, found := pod.Annotations[AnnotationPodNeedEIP]; found {
-		needEIP = strings.EqualFold(val, "true")
-	}
-
-	uniID := strings.TrimSpace(pod.Annotations[AnnotationUNIID])
-	eipID := strings.TrimSpace(pod.Annotations[AnnotationEIPID])
-	eipAddr := strings.TrimSpace(pod.Annotations[AnnotationEIPAddr])
-
-	// 注解中指定了已有的 UNI/EIP 时，即使 Pod 忘记申请 device plugin 资源，也认为它需要独占 UNI。
-	annotationDriven := uniID != "" || eipID != "" || eipAddr != "" || needEIP
-	if !annotationDriven && !podRequestUNIDevice(pod) {
-		return false, nil
-	}
-	if needEIP || eipID != "" || eipAddr != "" {
-		needEIP = true
-	}
-
-	cfg := &EIPCfg{
-		UNIId:            uniID,
-		EIPId:            eipID,
-		EIPAddr:          eipAddr,
-		EnableEIP:        needEIP,
-		PayMode:          pod.Annotations[AnnotationEIPPayMode],
-		ChargeType:       pod.Annotations[AnnotationEIPChargeType],
-		ShareBandwidthId: pod.Annotations[AnnotationShareBandwidthId],
-		FirewallId:       pod.Annotations[AnnotationFirewallId],
-		Bandwidth:        2,
-		Quantity:         1,
-	}
-	if len(pod.Annotations[AnnotationEIPBandwidth]) > 0 {
-		if bandwidth, err := strconv.Atoi(pod.Annotations[AnnotationEIPBandwidth]); err == nil && bandwidth > 0 {
-			cfg.Bandwidth = bandwidth
-			cfg.BandwidthSet = true
-		} else {
-			ulog.Warnf("Cannot parse annotation %s of pod %s/%s, %v", AnnotationEIPBandwidth, pod.Namespace, pod.Name, err)
-		}
-	}
-	if len(pod.Annotations[AnnotationEIPQuantity]) > 0 {
-		if quantity, err := strconv.Atoi(pod.Annotations[AnnotationEIPQuantity]); err == nil && quantity > 0 {
-			cfg.Quantity = quantity
-		} else {
-			ulog.Warnf("Cannot parse annotation %s of pod %s/%s, %v", AnnotationEIPQuantity, pod.Namespace, pod.Name, err)
-		}
-	}
-
-	return true, cfg
+	// 注解解析与告警都在 pkg/unicfg 中完成，这里只做别名导出。
+	return unicfg.ParsePodConfig(pod)
 }
 
 // 参数calicoPolicyFlag设置为true则在申请到ip以后更新到annotation

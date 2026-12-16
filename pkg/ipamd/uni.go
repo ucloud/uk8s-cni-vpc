@@ -14,6 +14,7 @@
 package ipamd
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -21,8 +22,10 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/ucloud/ucloud-sdk-go/services/vpc"
+	v1beta1 "github.com/ucloud/uk8s-cni-vpc/kubernetes/apis/vipcontroller/v1beta1"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/iputils"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
+	"github.com/ucloud/uk8s-cni-vpc/pkg/vpcres"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 	"github.com/vishvananda/netlink"
 	v1 "k8s.io/api/core/v1"
@@ -41,7 +44,8 @@ const (
 )
 
 // setupDedicatedUNIForPod 为 Pod 创建 UNI，将其移入 Pod 的网络命名空间，并在需要时为其绑定 EIP。
-func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIPCfg) (*vpc.NetworkInterface, string, error) {
+// claim 非空表示该 UNI 由同名 UniClaim 托管：UNI/EIP 需要跨 Pod 重建复用，且由vpc-controller 负责最终回收。
+func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIPCfg, claim *v1beta1.UniClaim) (*vpc.NetworkInterface, string, error) {
 	ulog.Infof("Set up dedicated UNI for pod %s/%s, network namespace %s", pod.Namespace, pod.Name, netNS)
 
 	// 串行化整个配置过程：判断注解指定的 UNI 是否可用、以及把它移入 Pod 命名空间，
@@ -49,27 +53,74 @@ func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIP
 	s.uniAssignLock.Lock()
 	defer s.uniAssignLock.Unlock()
 
+	if claim != nil {
+		latest, err := s.tryAcquireUniClaim(claim, pod)
+		if err != nil {
+			if errors.Is(err, errUniClaimBusy) {
+				return nil, "", fmt.Errorf("uniclaim %s/%s is still used by another pod instance: %w", claim.Namespace, claim.Name, err)
+			}
+			return nil, "", err
+		}
+		claim = latest
+		// 资源归属跟着 claim 走，而不是 Pod 实例。
+		cfg.RemarkID = string(claim.UID)
+		cfg.ClaimName = claim.Name
+	}
+	// detachOwnedUNI 判断是否可以将一块挂在别的实例上的 UNI 解绑。
+	detachOwnedUNI := func(uni *vpc.NetworkInterface) bool {
+		return claim != nil && uni.Remark == getUNetRemark(cfg.RemarkIDForPod(pod))
+	}
+
 	created := false
+	detachFrom := ""
 	uniID := cfg.UNIId
 	if uniID != "" {
 		// Pod（或该 Pod 之前的某次 ADD）指定了一块特定的 UNI。
-		// 该注解可能指向一块已经不可用的 UNI，如果是 则把 uniID 置空，后续新建一块 UNI。
-		if uni, err := s.uapiDescribeUNI(uniID); err != nil {
+		uni, err := s.uapiDescribeUNI(uniID)
+		switch {
+		case err != nil:
 			ulog.Warnf("UNI %s requested by pod %s/%s is not found (%v), create a new one", uniID, pod.Namespace, pod.Name, err)
 			uniID = ""
-		} else if uni.AttachInstanceId != "" && uni.AttachInstanceId != s.hostId {
-			ulog.Warnf("UNI %s requested by pod %s/%s is attached to %s, create a new one", uniID, pod.Namespace, pod.Name, uni.AttachInstanceId)
-			uniID = ""
-		} else if uni.AttachInstanceId == s.hostId && !interfaceInHostNamespace(uni) {
+		case uni.AttachInstanceId != "" && uni.AttachInstanceId != s.hostId:
+			if detachOwnedUNI(uni) {
+				// 允许跨节点迁移：先解绑旧实例，再由 setupUNI 挂载到本节点。
+				ulog.Infof("UNI %s of pod %s/%s is attached to %s, migrate it to %s",
+					uniID, pod.Namespace, pod.Name, uni.AttachInstanceId, s.hostId)
+				detachFrom = uni.AttachInstanceId
+			} else if claim != nil {
+				// claim 记录了一块并非由 ipamd 创建、且仍挂在其他实例上的 UNI，不做自动迁移，重试等待人工处理。
+				return nil, "", fmt.Errorf("UNI %s of pod %s/%s is attached to %s and is not managed by ipamd, cannot migrate it",
+					uniID, pod.Namespace, pod.Name, uni.AttachInstanceId)
+			} else {
+				ulog.Warnf("UNI %s requested by pod %s/%s is attached to %s, create a new one", uniID, pod.Namespace, pod.Name, uni.AttachInstanceId)
+				uniID = ""
+			}
+		case uni.AttachInstanceId == s.hostId && !interfaceInHostNamespace(uni):
 			// UNI 挂载在本节点上，但它的网卡不在宿主机的网络命名空间里。
 			if linkInNetNSPath(netNS, uni.MacAddress) {
 				ulog.Infof("UNI %s requested by pod %s/%s is already in its network namespace, reuse it", uniID, pod.Namespace, pod.Name)
+			} else if claim != nil && claim.Status.AttachedPodUID != string(pod.UID) && detachOwnedUNI(uni) {
+				// 网卡还残留在上一个 Pod 实例（已不存在）的网络命名空间里，解绑后重新挂载即可恢复正常。
+				ulog.Infof("UNI %s of pod %s/%s is stuck in a stale network namespace, detach and re-attach it",
+					uniID, pod.Namespace, pod.Name)
+				detachFrom = s.hostId
+			} else if claim != nil {
+				// 本 Pod 的上一次 ADD 尚未完成，等待其网络命名空间就绪。
+				return nil, "", fmt.Errorf("UNI %s of pod %s/%s is not available in host namespace yet, retry later",
+					uniID, pod.Namespace, pod.Name)
 			} else {
 				ulog.Warnf("UNI %s requested by pod %s/%s is not available in host namespace, create a new one", uniID, pod.Namespace, pod.Name)
 				uniID = ""
 			}
 		}
 	}
+
+	if detachFrom != "" {
+		if err := s.uapiDetachUNI(detachFrom, uniID); err != nil {
+			return nil, "", fmt.Errorf("cannot detach UNI %s from %s while migrating it: %v", uniID, detachFrom, err)
+		}
+	}
+
 	if uniID == "" {
 		var err error
 		uniID, err = s.uapiCreateUNI(pod, cfg)
@@ -88,66 +139,78 @@ func (s *ipamServer) setupDedicatedUNIForPod(pod *v1.Pod, netNS string, cfg *EIP
 	if err != nil {
 		ulog.Errorf("Set up UNI %v for pod %s/%s error: %v", uniID, pod.Namespace, pod.Name, err)
 		if created {
-			s.rollBackUNI(string(pod.UID), uniID)
+			s.rollBackUNI(cfg.RemarkIDForPod(pod), uniID)
 		}
 		return nil, "", err
 	}
 
-	// 用户在注解中指定了已有的 UNI 时，该 UNI 上与 EIP 相关的一切都保持原样
-	userSpecifiedUNI := reusedUserSpecifiedUNI(pod, uni, created)
-
-	// 用户指定的 UNI 只保证 uni-id 注解存在，不改动其 EIP 相关的注解。
-	annotations := map[string]string{AnnotationUNIID: uni.InterfaceId}
-	var eipID string
-	if userSpecifiedUNI {
-		ulog.Infof("UNI %s of pod %s/%s is specified by user, skip all EIP operations", uni.InterfaceId, pod.Namespace, pod.Name)
+	// 只有 ipamd 为这个 Pod 创建的 UNI 才由 ipamd 负责其 EIP。
+	// 用户通过 uni-id 自备的 UNI，此时忽略 eip / eip-id / eip-addr 注解，既不申请也不绑定 EIP。
+	ownedByIpamd := created || uni.Remark == getUNetRemark(cfg.RemarkIDForPod(pod))
+	eipCfg := cfg
+	if !ownedByIpamd {
 		if cfg.EnableEIP || cfg.EIPId != "" || cfg.EIPAddr != "" {
-			ulog.Warnf("Pod %s/%s specifies both uni-id and EIP annotations, ignore the EIP annotations and keep EIPs of UNI %s as they are",
-				pod.Namespace, pod.Name, uni.InterfaceId)
+			ulog.Infof("UNI %s of pod %s/%s is not created by ipamd, ignore its EIP annotations and use the UNI as-is",
+				uni.InterfaceId, pod.Namespace, pod.Name)
 		}
-	} else {
-		eipID, err = s.ensureEIPForUNI(pod, cfg, uni.InterfaceId)
-		if err != nil {
-			ulog.Errorf("Ensure EIP for pod %s/%s in UNI %v error: %v", pod.Namespace, pod.Name, uni.InterfaceId, err)
-			if created {
-				s.rollBackUNI(string(pod.UID), uniID)
-			}
-			return nil, "", err
+		ignored := *cfg
+		ignored.EnableEIP = false
+		ignored.EIPId = ""
+		ignored.EIPAddr = ""
+		eipCfg = &ignored
+	} else if claim != nil && claim.Status.EIPID != "" {
+		// claim 记录的 EIP 优先，确保 Pod 重建后公网地址不变。
+		preserved := *cfg
+		preserved.RemarkID = cfg.RemarkID
+		preserved.ClaimName = cfg.ClaimName
+		preserved.EnableEIP = true
+		preserved.EIPId = claim.Status.EIPID
+		preserved.EIPAddr = ""
+		eipCfg = &preserved
+	}
+
+	eipID, err := s.ensureEIPForUNI(pod, eipCfg, uni.InterfaceId)
+	if err != nil {
+		ulog.Errorf("Ensure EIP for pod %s/%s in UNI %v error: %v", pod.Namespace, pod.Name, uni.InterfaceId, err)
+		if created {
+			s.rollBackUNI(cfg.RemarkIDForPod(pod), uniID)
 		}
-		if eipID != "" {
-			annotations[AnnotationEIPID] = eipID
-			if eipSet, err := s.uapiDescribeEIP(eipID); err == nil && len(eipSet.EIPAddr) > 0 {
-				annotations[AnnotationEIPAddr] = eipSet.EIPAddr[0].IP
-			}
-		}
+		return nil, "", err
 	}
 
 	uni, err = s.uapiDescribeUNI(uni.InterfaceId)
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot describe UNI %s after setting it up: %v", uniID, err)
 	}
-	// 用户指定的 UNI 上如果绑定了 EIP，将它记录起来
-	if userSpecifiedUNI {
-		eipID = ""
-		if len(uni.EIPIdSet) > 0 {
-			eipID = uni.EIPIdSet[0]
+
+	annotations := map[string]string{AnnotationUNIID: uni.InterfaceId}
+	if claim != nil {
+		annotations[AnnotationUNIClaim] = claim.Name
+	}
+	if eipID != "" {
+		annotations[AnnotationEIPID] = eipID
+		if eipSet, err := s.uapiDescribeEIP(eipID); err == nil && len(eipSet.EIPAddr) > 0 {
+			annotations[AnnotationEIPAddr] = eipSet.EIPAddr[0].IP
 		}
+	} else if !ownedByIpamd && len(uni.EIPIdSet) > 0 {
+		// Pod 自备的 UNI：EIP 由用户管理，这里只把 UNI 上已有的 EIP 记录下来供排查，不会对 EIP 做任何申请、绑定或解绑操作。
+		ulog.Infof("UNI %s of pod %s/%s already has EIP %v, keep it as-is",
+			uni.InterfaceId, pod.Namespace, pod.Name, uni.EIPIdSet)
 	}
 	if err := s.setPodAnnotation(pod, annotations); err != nil {
 		ulog.Warnf("Update annotation for pod %s/%s error: %v", pod.Namespace, pod.Name, err)
 	}
 
+	if claim != nil {
+		if err := s.markUniClaimAttached(claim, pod, uni, eipID, ownedByIpamd); err != nil {
+			// 状态写入失败不应让 CNI ADD 失败：资源已就绪，下一次 ADD 会重新写入。
+			ulog.Warnf("Update UniClaim %s/%s status error: %v", claim.Namespace, claim.Name, err)
+		}
+	}
+
 	ulog.Infof("Pod %s/%s, network namespace %s now has dedicated UNI %s, EIP %q",
 		pod.Namespace, pod.Name, netNS, uni.InterfaceId, eipID)
 	return uni, eipID, nil
-}
-
-// reusedUserSpecifiedUNI 判断本次 ADD 复用的 UNI 是否是用户在注解中指定的已有 UNI。
-func reusedUserSpecifiedUNI(pod *v1.Pod, uni *vpc.NetworkInterface, created bool) bool {
-	if created || uni == nil {
-		return false
-	}
-	return uni.Remark != getUNetRemark(string(pod.UID))
 }
 
 // ensureEIPForUNI 确保有一块 EIP 绑定在 UNI 上。当 Pod 不需要 EIP 时返回空字符串。
@@ -195,9 +258,11 @@ func (s *ipamServer) ensureEIPForUNI(pod *v1.Pod, cfg *EIPCfg, uniID string) (st
 	return eipID, nil
 }
 
-func (s *ipamServer) rollBackUNI(podUID string, interfaceId string) {
+// rollBackUNI 在配置失败时异步回收刚创建的资源。remarkID 是写入 UNI/EIP 的
+// 归属标识，用于判断资源是否由 ipamd 创建。
+func (s *ipamServer) rollBackUNI(remarkID string, interfaceId string) {
 	go func() {
-		if err := s.releaseUNI(podUID, interfaceId); err != nil {
+		if err := s.releaseUNI(remarkID, interfaceId); err != nil {
 			ulog.Errorf("Release UNI %s error: %v", interfaceId, err)
 		}
 	}()
@@ -208,6 +273,19 @@ func (s *ipamServer) tearDownDedicatedUNIForPod(pn *rpc.PodNetwork) error {
 	if pn.InterfaceID == "" {
 		return nil
 	}
+
+	// 由 UniClaim 托管的 UNI 需要保留给同名 Pod 重建时复用：只更新 claim 状态，
+	// 不解绑 EIP、不 detach、不删除。真正的回收由 vpc-controller 在 claim 删除时完成。
+	backed, err := s.markUniClaimDetached(pn)
+	if err != nil {
+		// 状态写入失败时不做任何销毁动作，让 CNI DEL 重试。
+		return fmt.Errorf("update uniclaim for %s/%s: %v", pn.PodNS, pn.PodName, err)
+	}
+	if backed {
+		ulog.Infof("Keep UNI %s of pod %s/%s attached for its UniClaim", pn.InterfaceID, pn.PodNS, pn.PodName)
+		return nil
+	}
+
 	if err := s.releaseUNI(pn.PodUID, pn.InterfaceID); err != nil {
 		return fmt.Errorf("fail to release uni %s, %v", pn.InterfaceID, err)
 	}
@@ -216,10 +294,10 @@ func (s *ipamServer) tearDownDedicatedUNIForPod(pn *rpc.PodNetwork) error {
 
 // releaseUNI 将 UNI 从实例上摘除。当该 UNI 是 ipamd 为此 Pod 创建的时候，
 // 绑定在其上的 EIP 也会被解绑，其中由 ipamd 创建的 EIP 会被释放，最后删除 UNI。
-func (s *ipamServer) releaseUNI(podUID, uniId string) error {
+func (s *ipamServer) releaseUNI(owner, uniId string) error {
 	uni, err := s.uapiDescribeUNI(uniId)
 	if err != nil {
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, vpcres.ErrResourceNotFound) {
 			ulog.Infof("UNI %s has already been deleted in previous CNI command DEL", uniId)
 			return nil
 		}
@@ -232,7 +310,7 @@ func (s *ipamServer) releaseUNI(podUID, uniId string) error {
 		return nil
 	}
 
-	expectedRemark := getUNetRemark(podUID)
+	expectedRemark := getUNetRemark(owner)
 	createdByIpamd := uni.Remark == expectedRemark
 
 	// ipamd 为此 Pod 创建的 EIP 总是需要解绑并释放。
@@ -257,7 +335,7 @@ func (s *ipamServer) releaseUNI(podUID, uniId string) error {
 				return fmt.Errorf("release EIP %s error: %v", eip, err)
 			}
 		} else {
-			ulog.Infof("EIP %s was not created for pod %s, keep it", eip, podUID)
+			ulog.Infof("EIP %s was not created for %s, keep it", eip, owner)
 		}
 	}
 
@@ -269,7 +347,7 @@ func (s *ipamServer) releaseUNI(podUID, uniId string) error {
 	}
 
 	if !createdByIpamd {
-		ulog.Infof("UNI %s was not created for pod %s, keep it", uniId, podUID)
+		ulog.Infof("UNI %s was not created for %s, keep it", uniId, owner)
 		return nil
 	}
 

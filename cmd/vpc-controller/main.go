@@ -27,6 +27,7 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/pkg/uapi"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/version"
+	"github.com/ucloud/uk8s-cni-vpc/pkg/vpcres"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/informers"
@@ -80,7 +81,18 @@ func main() {
 	}
 
 	stsInformer := informers.NewSharedInformerFactory(kubeClient, 0)
-	stsController := NewStsController(stsInformer.Apps().V1().StatefulSets(), kubeClient, vipClient)
+	stsLister := stsInformer.Apps().V1().StatefulSets().Lister()
+
+	// UniClaim 是否可用取决于集群是否安装了对应的 CRD。旧集群没有该 CRD，
+	// 独占 UNI 仍然按原有方式（Pod 删除即释放）工作。
+	uniClaimEnabled := uniClaimAPIAvailable(context.Background(), vipClient)
+	uapiClient, err := uapi.NewClient()
+	if err != nil {
+		ulog.Errorf("Failed to init uapi client for uniclaim controller, UNI preservation disabled: %v", err)
+		uniClaimEnabled = false
+	}
+
+	stsController := NewStsController(stsInformer.Apps().V1().StatefulSets(), kubeClient, vipClient, uniClaimEnabled)
 	stsInformer.Start(stopCh)
 	// Sts controller
 	go stsController.Run(4, stopCh)
@@ -88,6 +100,23 @@ func main() {
 	vpcIpClaimInformer := crdinformers.NewSharedInformerFactory(vipClient, 0)
 	vipController := NewVipController(vpcIpClaimInformer.Vipcontroller().V1beta1().VpcIpClaims(), vipClient, kubeClient)
 	vpcIpClaimInformer.Start(stopCh)
+
+	if uniClaimEnabled {
+		uniClaimInformer := crdinformers.NewSharedInformerFactory(vipClient, uniClaimResyncPeriod)
+		uniClaimController := NewUniClaimController(
+			uniClaimInformer.Vipcontroller().V1beta1().UniClaims(),
+			stsLister,
+			vipClient,
+			kubeClient,
+			vpcres.New(uapiClient),
+		)
+		uniClaimInformer.Start(stopCh)
+		go uniClaimController.Run(2, stopCh)
+	} else {
+		ulog.Warnf("UniClaim controller is disabled because the CRD is unavailable")
+	}
+
+	// VpcIpClaim controller 阻塞主 goroutine，直到收到退出信号。
 	vipController.Run(2, stopCh)
 }
 

@@ -15,4 +15,6 @@
 
 package v1beta1
 
+type UniClaimExpansion interface{}
+
 type VpcIpClaimExpansion interface{}

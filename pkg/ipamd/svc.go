@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/pkg/kubeclient"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/uapi"
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
+	"github.com/ucloud/uk8s-cni-vpc/pkg/vpcres"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 
 	"github.com/boltdb/bolt"
@@ -79,6 +81,13 @@ type ipamServer struct {
 	// supportUNI 表示当前实例是否支持挂载 UNI。
 	supportUNI bool
 
+	// uniClaimSupported 表示集群中已安装 UniClaim CRD，独占 UNI 需要按 Pod 名
+	// 持久化并由 vpc-controller 管理其生命周期。CNI ADD 并发执行，读写都用原子操作。
+	uniClaimSupported atomic.Bool
+
+	// vpcres 封装 UNI/EIP 的 VPC 操作，供 ipamd 与 vpc-controller 共用。
+	vpcres *vpcres.Client
+
 	// uniAssignLock 用于串行化通过 network.kubernetes.io/uni-id 注解指定 UNI 的分配过程，
 	// 避免两个 Pod 并发抢到同一块 UNI。
 	uniAssignLock sync.Mutex
@@ -116,11 +125,13 @@ func Start() error {
 		kubeClient: kubeClient,
 		crdClient:  crdClient,
 
-		uapi: uapiClient,
+		uapi:   uapiClient,
+		vpcres: vpcres.New(uapiClient),
 
 		nodeName: os.Getenv("KUBE_NODE_NAME"),
 	}
 	ipd.initServer()
+	ipd.uniClaimSupported.Store(ProbeUniClaimAPI(context.Background(), crdClient))
 	versionCtx, cancelVersionLoad := context.WithTimeout(context.Background(), versionLoadTimeout)
 	cniVersion, versionErr := loadCNIVersion(versionCtx, cniBinaryPath)
 	cancelVersionLoad()

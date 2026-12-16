@@ -25,6 +25,10 @@ type FakeVipcontrollerV1beta1 struct {
 	*testing.Fake
 }
 
+func (c *FakeVipcontrollerV1beta1) UniClaims(namespace string) v1beta1.UniClaimInterface {
+	return &FakeUniClaims{c, namespace}
+}
+
 func (c *FakeVipcontrollerV1beta1) VpcIpClaims(namespace string) v1beta1.VpcIpClaimInterface {
 	return &FakeVpcIpClaims{c, namespace}
 }

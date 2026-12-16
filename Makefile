@@ -30,7 +30,7 @@ DOCKER_BUCKET:=$(if $(DEPLOY),$(DOCKER_DEPLOY_BUCKET),$(DOCKER_TEST_BUCKET))
 CNIVPC_IMAGE:=$(DOCKER_BUCKET)/cni-vpc-node:$(DOCKER_LABEL)
 CNIVPC_INIT_IMAGE:=$(DOCKER_BUCKET)/cni-vpc-init:$(DOCKER_LABEL)
 IPAMD_IMAGE:=$(DOCKER_BUCKET)/cni-vpc-ipamd:$(DOCKER_LABEL)
-VIP_CONTROLLER_IMAGE:=$(DOCKER_BUCKET)/vip-controller:$(DOCKER_LABEL)
+VPC_CONTROLLER_IMAGE:=$(DOCKER_BUCKET)/vpc-controller:$(DOCKER_LABEL)
 
 DOCKER_CMD:=$(if $(DOCKER_CMD),$(DOCKER_CMD),docker)
 
@@ -64,12 +64,12 @@ ipamd:
 	$(DOCKER_CMD) push $(IPAMD_IMAGE)
 	@echo "Build done: $(IPAMD_IMAGE)"
 
-.PHONY: vip-controller
-vip-controller:
-	CGO_ENABLED=0 GOOS="linux" GOARCH="amd64" go build ${LDFLAGS} -o ./bin/vip-controller ./cmd/vip-controller
-	$(DOCKER_CMD) build -t $(VIP_CONTROLLER_IMAGE) -f dockerfiles/vip-controller/Dockerfile .
-	$(DOCKER_CMD) push $(VIP_CONTROLLER_IMAGE)
-	@echo "Build done: $(VIP_CONTROLLER_IMAGE)"
+.PHONY: vpc-controller
+vpc-controller:
+	CGO_ENABLED=0 GOOS="linux" GOARCH="amd64" go build ${LDFLAGS} -o ./bin/vpc-controller ./cmd/vpc-controller
+	$(DOCKER_CMD) build -t $(VPC_CONTROLLER_IMAGE) -f dockerfiles/vpc-controller/Dockerfile .
+	$(DOCKER_CMD) push $(VPC_CONTROLLER_IMAGE)
+	@echo "Build done: $(VPC_CONTROLLER_IMAGE)"
 
 .PHONY: release-ip
 release-ip:
