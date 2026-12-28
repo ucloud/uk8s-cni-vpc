@@ -81,6 +81,9 @@ type ipamServer struct {
 	// The tcp address to listen
 	tcpAddr string
 
+	// TLS material for the inter-node TCP gRPC server.
+	tlsMaterial *certReloader
+
 	uapi *uapi.ApiClient
 }
 
@@ -104,7 +107,6 @@ func Start() error {
 		return fmt.Errorf("failed to init uapi client: %v", err)
 	}
 
-	server := grpc.NewServer()
 	ipd := &ipamServer{
 		kubeClient: kubeClient,
 		crdClient:  crdClient,
@@ -114,6 +116,38 @@ func Start() error {
 		nodeName: os.Getenv("KUBE_NODE_NAME"),
 	}
 	ipd.initServer()
+
+	// Remove a stale socket before certificate loading. Otherwise a missing or
+	// invalid certificate can leave the CNI pointing at a dead local server.
+	if pathExist(IpamdServiceSocket) {
+		if err := os.Remove(IpamdServiceSocket); err != nil {
+			return fmt.Errorf("remove stale ipamd socket: %v", err)
+		}
+	}
+
+	tlsOptions, err := mtlsOptionsFromEnv(ipd.nodeName)
+	if err != nil {
+		return fmt.Errorf("parse ipamd TLS options: %v", err)
+	}
+	tlsMaterial, err := newCertReloader(tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP)
+	if err != nil {
+		ulog.Warnf("Load local ipamd certificate failed, requesting a CSR: %v", err)
+		var kubeletClient *kubernetes.Clientset
+		kubeletClient, err = kubeclient.GetKubeletClient()
+		if err != nil {
+			return fmt.Errorf("initialize ipamd CSR client: %v", err)
+		}
+		tlsMaterial, err = requestMTLSMaterial(context.Background(), tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP, kubeletClient)
+		if err != nil {
+			return fmt.Errorf("request ipamd TLS material: %v", err)
+		}
+	}
+	ipd.tlsMaterial = tlsMaterial
+	tcpServer, err := newPeerGRPCServer(ipd, tlsMaterial)
+	if err != nil {
+		return fmt.Errorf("create peer gRPC server: %v", err)
+	}
+	localServer := newLocalGRPCServer(ipd)
 	versionCtx, cancelVersionLoad := context.WithTimeout(context.Background(), versionLoadTimeout)
 	cniVersion, versionErr := loadCNIVersion(versionCtx, cniBinaryPath)
 	cancelVersionLoad()
@@ -125,13 +159,7 @@ func Start() error {
 	if err != nil {
 		return fmt.Errorf("failed to migrate v1 bolt db: %v", err)
 	}
-	// Enable telemetry
-	rpc.RegisterCNIIpamServer(server, ipd)
 	ulog.Infof("Start ipamd on node %v %v, kubernetes version: %v", os.Getenv("KUBE_NODE_NAME"), ipd.hostId, ipd.k8sVersion)
-
-	if pathExist(IpamdServiceSocket) {
-		os.Remove(IpamdServiceSocket)
-	}
 
 	go ipd.ipPoolWatermarkManager()
 	go ipd.reconcile()
@@ -154,6 +182,11 @@ func Start() error {
 	if err != nil {
 		ulog.Fatalf("listen socket: %v", err)
 	}
+	if err := os.Chmod(IpamdServiceSocket, 0600); err != nil {
+		socketListenr.Close()
+		ulog.Fatalf("chmod socket %s: %v", IpamdServiceSocket, err)
+	}
+	ulog.Infof("Unix socket %s permissions set to 0600", IpamdServiceSocket)
 
 	tcpListener, err := net.Listen("tcp", ipd.tcpAddr)
 	if err != nil {
@@ -164,16 +197,16 @@ func Start() error {
 		ulog.Errorf("Listen IPAMD HTTP server error; version and log endpoints are disabled: %+v", err)
 	}
 
-	go cleanUpOnTermination(server, versionServer, ipd)
+	go cleanUpOnTermination(localServer, tcpServer, versionServer, ipd)
 
 	errChan := make(chan error, 2)
 	go func() {
 		ulog.Infof("Start to serve socket: %s", IpamdServiceSocket)
-		errChan <- errors.Wrap(server.Serve(socketListenr), "ipamd.Start serve socket")
+		errChan <- errors.Wrap(localServer.Serve(socketListenr), "ipamd.Start serve socket")
 	}()
 	go func() {
-		ulog.Infof("Start to serve tcp: %s", ipd.tcpAddr)
-		errChan <- errors.Wrap(server.Serve(tcpListener), "ipamd.Start serve tcp")
+		ulog.Infof("Start to serve tcp with mTLS: %s", ipd.tcpAddr)
+		errChan <- errors.Wrap(tcpServer.Serve(tcpListener), "ipamd.Start serve tcp")
 	}()
 	if versionListener != nil {
 		go func() {
@@ -314,7 +347,7 @@ func (s *ipamServer) migrateV1BoltDB() error {
 
 // Remove socket file on my termination.
 // Remove any pre-allocated secondary vpc ip.
-func cleanUpOnTermination(s *grpc.Server, versionServer *http.Server, ipd *ipamServer) {
+func cleanUpOnTermination(localServer, tcpServer *grpc.Server, versionServer *http.Server, ipd *ipamServer) {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
@@ -332,7 +365,8 @@ func cleanUpOnTermination(s *grpc.Server, versionServer *http.Server, ipd *ipamS
 		ulog.Errorf("Close boltdb handler error: %v", err)
 	}
 
-	s.Stop()
+	localServer.Stop()
+	tcpServer.Stop()
 
 	ulog.Infof("Good Bye!")
 	ulog.Flush()

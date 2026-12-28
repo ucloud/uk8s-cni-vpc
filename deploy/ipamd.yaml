@@ -107,6 +107,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: IPAMD_TLS_SECRET_DIR
+              value: "/etc/cni-vpc/tls"
+            - name: IPAMD_TLS_IDENTITY_DIR
+              value: "/var/lib/cni-vpc/ipamd-tls"
           volumeMounts:
             - name: user-config
               mountPath: /etc/uk8s/
@@ -124,6 +128,11 @@ spec:
             - name: var-run-ns
               mountPath: /var/run/netns/
               mountPropagation: "Bidirectional"
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls
+              readOnly: true
+            - name: ipamd-identity
+              mountPath: /var/lib/cni-vpc/ipamd-tls
             - name: host-data
               mountPath: /etc/kubernetes
               readOnly: true
@@ -151,6 +160,14 @@ spec:
         - name: user-config
           configMap:
             name: uk8sconfig
+        - name: ipamd-tls
+          secret:
+            secretName: cni-vpc-ipamd-tls
+            defaultMode: 0400
+        - name: ipamd-identity
+          hostPath:
+            path: /var/lib/cni-vpc/ipamd-tls
+            type: DirectoryOrCreate
         - name: host-data
           hostPath:
             path: /etc/kubernetes
