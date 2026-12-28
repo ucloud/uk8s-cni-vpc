@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -34,7 +35,9 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -148,16 +151,21 @@ func assignPodIp(podName, podNS, netNS, sandboxId string) (*podIPAssignment, err
 		}
 	}
 
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	// request ipamd only if pod is not bound to podnetworking resource
-	if err == nil {
-		// There are two prerequisites for using ipamd:
-		// 1. The connection is successfully established, that is, Dial ok.
-		// 2. Check ipamd with ping request, it is in a healthy state.
+	if ipamdSocketExists() {
+		conn, err := dialIpamd()
+		if err != nil {
+			return nil, fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
+		}
 		defer conn.Close()
 		c := rpc.NewCNIIpamClient(conn)
-		if enabledIpamd(c) && ipamdSupportMultiSubnet(c) {
+		if err := pingIpamd(c); err != nil {
+			return nil, fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
+		}
+		supportMultiSubnet, err := ipamdSupportMultiSubnet(c)
+		if err != nil {
+			return nil, fmt.Errorf("check ipamd multi subnet support: %v", err)
+		}
+		if supportMultiSubnet {
 			ip, err := allocateSecondaryIPFromIpamd(c, uni, podName, podNS, netNS, sandboxId)
 			if err != nil {
 				return nil, fmt.Errorf("failed to call ipamd: %v", err)
@@ -168,6 +176,7 @@ func assignPodIp(podName, podNS, netNS, sandboxId string) (*podIPAssignment, err
 				natGWOutgoingEnabled: natGWOutgoingEnabled,
 			}, nil
 		}
+		ulog.Warnf("ipamd is running but does not support multi subnet, fallback to direct VPC allocation")
 	}
 
 	enableStaticIP, _, err := ipamd.IsPodEnableStaticIP(kubeClient, podName, podNS)
@@ -193,18 +202,26 @@ func assignPodIp(podName, podNS, netNS, sandboxId string) (*podIPAssignment, err
 // If there is ipamd daemon service, use ipamd to release Pod Ip;
 // if not, do this on myself.
 func releasePodIp(podName, podNS, sandboxId string, pn *rpc.PodNetwork) error {
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
+	if !ipamdSocketExists() {
 		return deallocateSecondaryIP(pn)
+	}
+	conn, err := dialIpamd()
+	if err != nil {
+		return fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
 	}
 	defer conn.Close()
 	c := rpc.NewCNIIpamClient(conn)
-	if enabledIpamd(c) && ipamdSupportMultiSubnet(c) {
-		return deallocateSecondaryIPFromIpamd(c, podName, podNS, sandboxId, pn)
-	} else {
-		return deallocateSecondaryIP(pn)
+	if err := pingIpamd(c); err != nil {
+		return fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
 	}
+	supportMultiSubnet, err := ipamdSupportMultiSubnet(c)
+	if err != nil {
+		return fmt.Errorf("check ipamd multi subnet support: %v", err)
+	}
+	if supportMultiSubnet {
+		return deallocateSecondaryIPFromIpamd(c, podName, podNS, sandboxId, pn)
+	}
+	return deallocateSecondaryIP(pn)
 }
 
 func allocateSecondaryIP(uni *vpc.NetworkInterface, podName, podNS, sandboxID string) (*rpc.PodNetwork, error) {
@@ -407,7 +424,7 @@ EXIT:
 		case <-timeout:
 			ulog.Warnf("Cannot load UNI %s info from metadata server, trying to delete", newUni.InterfaceId)
 			deleteNetworkInterface(vpccli, newUni.InterfaceId)
-			return nil, fmt.Errorf("timeout waiting for UNI %s to attach to instance %s",newUni.InterfaceId,instanceId)
+			return nil, fmt.Errorf("timeout waiting for UNI %s to attach to instance %s", newUni.InterfaceId, instanceId)
 		}
 	}
 
@@ -651,24 +668,39 @@ func deallocateSecondaryIP(pn *rpc.PodNetwork) error {
 	return err
 }
 
-// Check if there is ipamd service available by a gRPC Ping probe.
-func enabledIpamd(c rpc.CNIIpamClient) bool {
-	_, err := c.Ping(context.Background(), &rpc.PingRequest{})
+func ipamdSocketExists() bool {
+	_, err := os.Stat(ipamd.IpamdServiceSocket)
 	return err == nil
 }
 
-func ipamdSupportMultiSubnet(c rpc.CNIIpamClient) bool {
+func dialIpamd() (*grpc.ClientConn, error) {
+	return grpc.Dial(IpamdServiceSocket,
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+}
+
+// Check if there is ipamd service available by a gRPC Ping probe.
+func pingIpamd(c rpc.CNIIpamClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := c.Ping(ctx, &rpc.PingRequest{})
+	return err
+}
+
+func ipamdSupportMultiSubnet(c rpc.CNIIpamClient) (bool, error) {
 	resp, err := c.SupportMultiSubnet(context.Background(), &rpc.SupportMultiSubnetRequest{})
 	if err != nil {
-		ulog.Warnf("Failed to check multi subnet for ipamd: %v, you might need to update ipamd version", err)
-		return false
+		if status.Code(err) == codes.Unimplemented {
+			ulog.Warnf("Failed to check multi subnet for ipamd: %v, you might need to update ipamd version", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to check multi subnet for ipamd: %v", err)
 	}
 	if !resp.Support {
 		ulog.Warnf("ipamd does not support multi subnet")
-		return false
+		return false, nil
 	}
 
-	return true
+	return true, nil
 }
 
 func allocateSecondaryIPFromIpamd(c rpc.CNIIpamClient, uni *vpc.NetworkInterface, podName, podNS, netNS, sandboxID string) (*rpc.PodNetwork, error) {
@@ -720,18 +752,19 @@ func deallocateSecondaryIPFromIpamd(c rpc.CNIIpamClient, podName, podNS, podInfr
 // If there is ipamd daemon service, use ipamd to add PodNetworkRecord;
 // if not, do this on myself.
 func addPodNetworkRecord(podName, podNS, sandBoxID string, pn *rpc.PodNetwork) error {
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
+	if !ipamdSocketExists() {
 		return addPodNetworkRecordLocal(podName, podNS, sandBoxID, pn)
+	}
+	conn, err := dialIpamd()
+	if err != nil {
+		return fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
 	}
 	defer conn.Close()
 	c := rpc.NewCNIIpamClient(conn)
-	if enabledIpamd(c) {
-		return addPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID, pn)
-	} else {
-		return addPodNetworkRecordLocal(podName, podNS, sandBoxID, pn)
+	if err := pingIpamd(c); err != nil {
+		return fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
 	}
+	return addPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID, pn)
 }
 
 func addPodNetworkRecordLocal(podName, podNS, sandBoxID string, pn *rpc.PodNetwork) error {
@@ -765,18 +798,19 @@ func addPodNetworkRecordFromIpamd(c rpc.CNIIpamClient, podName, podNS, sandBoxID
 // If there is ipamd daemon service, use ipamd to delete NetworkRecord;
 // if not, do this on myself.
 func delPodNetworkRecord(podName, podNS, sandBoxID string) error {
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
+	if !ipamdSocketExists() {
 		return delPodNetworkRecordLocal(podName, podNS, sandBoxID)
+	}
+	conn, err := dialIpamd()
+	if err != nil {
+		return fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
 	}
 	defer conn.Close()
 	c := rpc.NewCNIIpamClient(conn)
-	if enabledIpamd(c) {
-		return delPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID)
-	} else {
-		return delPodNetworkRecordLocal(podName, podNS, sandBoxID)
+	if err := pingIpamd(c); err != nil {
+		return fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
 	}
+	return delPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID)
 }
 
 func delPodNetworkRecordLocal(podName, podNS, sandBoxID string) error {
@@ -809,27 +843,30 @@ func delPodNetworkRecordFromIpamd(c rpc.CNIIpamClient, podName, podNS, sandBoxID
 }
 
 func listPodNetworkRecords() ([]*rpc.PodNetwork, error) {
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err == nil {
+	if ipamdSocketExists() {
+		conn, err := dialIpamd()
+		if err != nil {
+			return nil, fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
+		}
 		defer conn.Close()
 		client := rpc.NewCNIIpamClient(conn)
-		if enabledIpamd(client) {
-			response, err := client.ListPodNetworkRecord(
-				context.Background(),
-				&rpc.ListPodNetworkRecordRequest{},
-			)
-			if err != nil {
-				return nil, errors.Wrap(err, "main.listPodNetworkRecords list from ipamd")
-			}
-			if response.Code != rpc.CNIErrorCode_CNISuccess {
-				return nil, errors.Errorf(
-					"main.listPodNetworkRecords ipamd returned code %d",
-					errors.Safe(response.Code),
-				)
-			}
-			return response.Networks, nil
+		if err := pingIpamd(client); err != nil {
+			return nil, fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
 		}
+		response, err := client.ListPodNetworkRecord(
+			context.Background(),
+			&rpc.ListPodNetworkRecordRequest{},
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "main.listPodNetworkRecords list from ipamd")
+		}
+		if response.Code != rpc.CNIErrorCode_CNISuccess {
+			return nil, errors.Errorf(
+				"main.listPodNetworkRecords ipamd returned code %d",
+				errors.Safe(response.Code),
+			)
+		}
+		return response.Networks, nil
 	}
 
 	db, err := accessToPodNetworkDB(CNIVpcDbName, storageFile)
@@ -847,18 +884,19 @@ func listPodNetworkRecords() ([]*rpc.PodNetwork, error) {
 // If there is ipamd daemon service, use ipamd to get PodNetworkRecord;
 // if not, do this on myself.
 func getPodNetworkRecord(podName, podNS, sandBoxID string) (*rpc.PodNetwork, error) {
-	conn, err := grpc.Dial(IpamdServiceSocket,
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
+	if !ipamdSocketExists() {
 		return getPodNetworkRecordLocal(podName, podNS, sandBoxID)
+	}
+	conn, err := dialIpamd()
+	if err != nil {
+		return nil, fmt.Errorf("dial ipamd socket %s: %v", ipamd.IpamdServiceSocket, err)
 	}
 	defer conn.Close()
 	c := rpc.NewCNIIpamClient(conn)
-	if enabledIpamd(c) {
-		return getPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID)
-	} else {
-		return getPodNetworkRecordLocal(podName, podNS, sandBoxID)
+	if err := pingIpamd(c); err != nil {
+		return nil, fmt.Errorf("ipamd socket exists but gRPC ping failed (refusing to bypass ipamd): %v", err)
 	}
+	return getPodNetworkRecordFromIpamd(c, podName, podNS, sandBoxID)
 }
 
 func getPodNetworkRecordLocal(podName, podNS, sandBoxID string) (*rpc.PodNetwork, error) {

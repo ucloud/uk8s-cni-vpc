@@ -88,19 +88,6 @@ var nodeKubeConfigPaths = []string{
 	"/etc/kubernetes/kubelet.kubeconfig",
 }
 
-const kubeletKubeConfigPath = "/etc/kubernetes/kubelet.kubeconfig"
-
-// GetKubeletClient returns a client authenticated as system:node:<nodeName>.
-// The ipamd CSR signer relies on this identity; do not substitute the shared
-// cnivpc kubeconfig, which does not prove which node submitted the request.
-func GetKubeletClient() (*kubernetes.Clientset, error) {
-	cfg, err := clientcmd.BuildConfigFromFlags("", kubeletKubeConfigPath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read kubelet kubeconfig: %v", err)
-	}
-	return kubernetes.NewForConfig(cfg)
-}
-
 func GetNodeClient() (*kubernetes.Clientset, error) {
 	for _, path := range nodeKubeConfigPaths {
 		_, err := os.Stat(path)

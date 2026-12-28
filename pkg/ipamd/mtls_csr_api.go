@@ -1,3 +1,16 @@
+// Copyright UCloud. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License"). You may
+// not use this file except in compliance with the License. A copy of the
+// License is located at
+//
+// https://www.apache.org/licenses/LICENSE-2.0
+//
+// or in the "license" file accompanying this file. This file is distributed
+// on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+// express or implied. See the License for the specific language governing
+// permissions and limitations under the License.
+
 package ipamd
 
 import (
@@ -13,20 +26,24 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-func useV1beta1CSR(client kubernetes.Interface) (bool, error) {
+// useV1beta1CSR reports whether the cluster only serves the legacy
+// certificates.k8s.io/v1beta1 CSR API (Kubernetes < 1.19). Discovery failures
+// default to v1 so a temporarily degraded discovery call does not break CSR
+// submission on supported clusters.
+func useV1beta1CSR(client kubernetes.Interface) bool {
 	info, err := client.Discovery().ServerVersion()
 	if err != nil {
-		return false, fmt.Errorf("detect Kubernetes CSR API version: %w", err)
+		return false
 	}
 	major, err := strconv.Atoi(info.Major)
 	if err != nil {
-		return false, fmt.Errorf("parse Kubernetes major version %q: %w", info.Major, err)
+		return false
 	}
 	minor, err := strconv.Atoi(strings.TrimRight(info.Minor, "+"))
 	if err != nil {
-		return false, fmt.Errorf("parse Kubernetes minor version %q: %w", info.Minor, err)
+		return false
 	}
-	return major == 1 && minor < 19, nil
+	return major == 1 && minor < 19
 }
 
 func getIPAMDCSR(ctx context.Context, client kubernetes.Interface, name string, beta bool) (*certv1.CertificateSigningRequest, error) {

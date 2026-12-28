@@ -115,8 +115,6 @@ func Start() error {
 
 		nodeName: os.Getenv("KUBE_NODE_NAME"),
 	}
-	ipd.initServer()
-
 	// Remove a stale socket before certificate loading. Otherwise a missing or
 	// invalid certificate can leave the CNI pointing at a dead local server.
 	if pathExist(IpamdServiceSocket) {
@@ -124,6 +122,7 @@ func Start() error {
 			return fmt.Errorf("remove stale ipamd socket: %v", err)
 		}
 	}
+	ipd.initServer()
 
 	tlsOptions, err := mtlsOptionsFromEnv(ipd.nodeName)
 	if err != nil {
@@ -132,12 +131,11 @@ func Start() error {
 	tlsMaterial, err := newCertReloader(tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP)
 	if err != nil {
 		ulog.Warnf("Load local ipamd certificate failed, requesting a CSR: %v", err)
-		var kubeletClient *kubernetes.Clientset
-		kubeletClient, err = kubeclient.GetKubeletClient()
-		if err != nil {
-			return fmt.Errorf("initialize ipamd CSR client: %v", err)
+		nodeClient, clientErr := kubeclient.GetNodeIdentityClient(ipd.nodeName)
+		if clientErr != nil {
+			return fmt.Errorf("initialize ipamd CSR client: %v", clientErr)
 		}
-		tlsMaterial, err = requestMTLSMaterial(context.Background(), tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP, kubeletClient)
+		tlsMaterial, err = requestMTLSMaterial(context.Background(), tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP, nodeClient)
 		if err != nil {
 			return fmt.Errorf("request ipamd TLS material: %v", err)
 		}

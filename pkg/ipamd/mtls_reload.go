@@ -16,6 +16,7 @@ package ipamd
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"os"
@@ -28,16 +29,17 @@ import (
 )
 
 const (
-	// IPAMDTLSSecretDirEnv points to the read-only public CA Secret mount.
-	// Node certificates and private keys instead use IPAMD_TLS_IDENTITY_DIR.
+	// IPAMDTLSSecretDirEnv points to the read-only Secret directory that now
+	// contains only the public CA certificate.
 	IPAMDTLSSecretDirEnv = "IPAMD_TLS_SECRET_DIR"
 
 	ipamdtlsCACertFileName = "ipamd-ca.crt"
 
 	DefaultIPAMDTLSSecretDir = "/etc/cni-vpc/tls"
 
-	// IPAMD_TLS_IDENTITY_DIR is a node-local hostPath. Private keys and CSR
-	// files never leave the node and are never stored in Kubernetes Secrets.
+	// IPAMDTLSIdentityDirEnv points to the node-local hostPath directory that
+	// stores this node's private key, CSR and signed certificate. These files
+	// never leave the node and are never stored in Kubernetes Secrets.
 	IPAMDTLSIdentityDirEnv     = "IPAMD_TLS_IDENTITY_DIR"
 	DefaultIPAMDTLSIdentityDir = "/var/lib/cni-vpc/ipamd-tls"
 )
@@ -51,7 +53,7 @@ type mtlsOptions struct {
 
 func mtlsOptionsFromEnv(nodeName string) (mtlsOptions, error) {
 	if err := validateNodeNameForSecretPath(nodeName); err != nil {
-		return mtlsOptions{}, fmt.Errorf("invalid node name for %s: %w", IPAMDTLSSecretDirEnv, err)
+		return mtlsOptions{}, fmt.Errorf("invalid node name: %w", err)
 	}
 	secretDir := strings.TrimSpace(os.Getenv(IPAMDTLSSecretDirEnv))
 	if secretDir == "" {
@@ -165,10 +167,12 @@ func loadMTLSMaterial(options mtlsOptions, nodeName string, nodeIP net.IP, now t
 	if err != nil {
 		return nil, [3]fileStamp{}, fmt.Errorf("read CA file %s: %w", options.CAFile, err)
 	}
-	caPool := x509.NewCertPool()
-	if !caPool.AppendCertsFromPEM(caPEM) {
-		return nil, [3]fileStamp{}, fmt.Errorf("parse CA file %s: no valid PEM certificate found", options.CAFile)
+	caCert, err := parsePEMCertificate(caPEM)
+	if err != nil {
+		return nil, [3]fileStamp{}, fmt.Errorf("parse CA file %s: %w", options.CAFile, err)
 	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
 
 	certPEM, err := os.ReadFile(options.CertFile)
 	if err != nil {
@@ -190,7 +194,7 @@ func loadMTLSMaterial(options mtlsOptions, nodeName string, nodeIP net.IP, now t
 		return nil, [3]fileStamp{}, fmt.Errorf("parse leaf certificate: %w", err)
 	}
 	cert.Leaf = leaf
-	if err := validateNodeCertificate(leaf, nodeName, nodeIP, now); err != nil {
+	if err := validateNodeCertificate(leaf, caCert, nodeName, nodeIP, now); err != nil {
 		return nil, [3]fileStamp{}, fmt.Errorf("validate node certificate: %w", err)
 	}
 
@@ -199,6 +203,18 @@ func loadMTLSMaterial(options mtlsOptions, nodeName string, nodeIP net.IP, now t
 		cert:   cert,
 		leaf:   leaf,
 	}, stamp, nil
+}
+
+func parsePEMCertificate(data []byte) (*x509.Certificate, error) {
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("no valid PEM certificate found")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	return cert, nil
 }
 
 func stampTLSFiles(options mtlsOptions) ([3]fileStamp, error) {
