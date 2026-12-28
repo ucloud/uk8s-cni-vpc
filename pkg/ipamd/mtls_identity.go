@@ -22,7 +22,8 @@ import (
 )
 
 const (
-	ipamdNodeCNPrefix = "system:cni-vpc-ipamd:node:"
+	ipamdNodeCNPrefix  = "system:cni-vpc-ipamd:node:"
+	ipamdNodeURIPrefix = "spiffe://uk8s.ucloud.cn/cni-vpc/ipamd/node/"
 )
 
 // ipamdNodeIdentityFromCert returns the node name encoded in an ipamd node
@@ -90,12 +91,9 @@ func containsIPAddress(addresses []net.IP, want net.IP) bool {
 	return false
 }
 
-func validateNodeCertificate(cert, caCert *x509.Certificate, nodeName string, nodeIP net.IP, now time.Time) error {
+func validateNodeCertificate(cert *x509.Certificate, nodeName string, nodeIP net.IP, now time.Time) error {
 	if cert == nil {
 		return fmt.Errorf("empty certificate")
-	}
-	if caCert == nil || !caCert.IsCA {
-		return fmt.Errorf("invalid CA certificate")
 	}
 	if nodeName == "" {
 		return fmt.Errorf("empty node name")
@@ -108,12 +106,6 @@ func validateNodeCertificate(cert, caCert *x509.Certificate, nodeName string, no
 	}
 	if now.After(cert.NotAfter) {
 		return fmt.Errorf("certificate expired at %s", cert.NotAfter.Format(time.RFC3339))
-	}
-	if now.After(caCert.NotAfter) {
-		return fmt.Errorf("CA certificate expired at %s", caCert.NotAfter.Format(time.RFC3339))
-	}
-	if err := cert.CheckSignatureFrom(caCert); err != nil {
-		return fmt.Errorf("certificate is not signed by the ipamd CA: %w", err)
 	}
 	if !hasExtKeyUsage(cert, x509.ExtKeyUsageServerAuth) {
 		return fmt.Errorf("certificate is missing serverAuth extended key usage")

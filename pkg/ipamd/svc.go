@@ -115,13 +115,6 @@ func Start() error {
 
 		nodeName: os.Getenv("KUBE_NODE_NAME"),
 	}
-	// Remove a stale socket before certificate loading. Otherwise a missing or
-	// invalid certificate can leave the CNI pointing at a dead local server.
-	if pathExist(IpamdServiceSocket) {
-		if err := os.Remove(IpamdServiceSocket); err != nil {
-			return fmt.Errorf("remove stale ipamd socket: %v", err)
-		}
-	}
 	ipd.initServer()
 
 	tlsOptions, err := mtlsOptionsFromEnv(ipd.nodeName)
@@ -130,15 +123,7 @@ func Start() error {
 	}
 	tlsMaterial, err := newCertReloader(tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP)
 	if err != nil {
-		ulog.Warnf("Load local ipamd certificate failed, requesting a CSR: %v", err)
-		nodeClient, clientErr := kubeclient.GetNodeIdentityClient(ipd.nodeName)
-		if clientErr != nil {
-			return fmt.Errorf("initialize ipamd CSR client: %v", clientErr)
-		}
-		tlsMaterial, err = requestMTLSMaterial(context.Background(), tlsOptions, ipd.nodeName, ipd.nodeIpAddr.IP, nodeClient)
-		if err != nil {
-			return fmt.Errorf("request ipamd TLS material: %v", err)
-		}
+		return fmt.Errorf("load ipamd TLS material: %v", err)
 	}
 	ipd.tlsMaterial = tlsMaterial
 	tcpServer, err := newPeerGRPCServer(ipd, tlsMaterial)
@@ -158,6 +143,10 @@ func Start() error {
 		return fmt.Errorf("failed to migrate v1 bolt db: %v", err)
 	}
 	ulog.Infof("Start ipamd on node %v %v, kubernetes version: %v", os.Getenv("KUBE_NODE_NAME"), ipd.hostId, ipd.k8sVersion)
+
+	if pathExist(IpamdServiceSocket) {
+		os.Remove(IpamdServiceSocket)
+	}
 
 	go ipd.ipPoolWatermarkManager()
 	go ipd.reconcile()
