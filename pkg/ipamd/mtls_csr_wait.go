@@ -29,17 +29,17 @@ import (
 )
 
 func waitIPAMDCSRCertificate(ctx context.Context, client kubernetes.Interface, csrPEM []byte) ([]byte, error) {
-	beta := useV1beta1CSR(client)
 	digest := sha256.Sum256(csrPEM)
 	name := "cni-vpc-ipamd-" + hex.EncodeToString(digest[:])[:40]
+	csrs := client.CertificatesV1().CertificateSigningRequests()
 
-	csr, err := getIPAMDCSR(ctx, client, name, beta)
+	csr, err := csrs.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if !kerrors.IsNotFound(err) {
 			return nil, fmt.Errorf("get ipamd CSR %q: %w", name, err)
 		}
-		request := buildIPAMDCSR(name, csrPEM, beta)
-		if err := submitIPAMDCSRVersion(ctx, client, request, beta); err != nil && !kerrors.IsAlreadyExists(err) {
+		request := buildIPAMDCSR(name, csrPEM)
+		if _, err := csrs.Create(ctx, request, metav1.CreateOptions{}); err != nil && !kerrors.IsAlreadyExists(err) {
 			return nil, fmt.Errorf("create ipamd CSR %q: %w", name, err)
 		}
 		ulog.Infof("Submitted ipamd node CSR %q, waiting for control plane signature", name)
@@ -52,7 +52,7 @@ func waitIPAMDCSRCertificate(ctx context.Context, client kubernetes.Interface, c
 	ticker := time.NewTicker(ipamdCSRRetryInterval)
 	defer ticker.Stop()
 	for {
-		csr, err := getIPAMDCSR(waitCtx, client, name, beta)
+		csr, err := csrs.Get(waitCtx, name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("get ipamd CSR %q: %w", name, err)
 		}
@@ -70,26 +70,23 @@ func waitIPAMDCSRCertificate(ctx context.Context, client kubernetes.Interface, c
 	}
 }
 
-func buildIPAMDCSR(name string, csrPEM []byte, beta bool) *certv1.CertificateSigningRequest {
-	request := &certv1.CertificateSigningRequest{
+func buildIPAMDCSR(name string, csrPEM []byte) *certv1.CertificateSigningRequest {
+	expirationSeconds := int32(ipamdNodeCertValidity / time.Second)
+	return &certv1.CertificateSigningRequest{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
 			Labels: map[string]string{ipamdCSRAppLabel: ipamdCSRAppName},
 		},
 		Spec: certv1.CertificateSigningRequestSpec{
-			Request:    csrPEM,
-			SignerName: ipamdSignerName,
+			Request:           csrPEM,
+			SignerName:        ipamdSignerName,
+			ExpirationSeconds: &expirationSeconds,
 			Usages: []certv1.KeyUsage{
 				certv1.UsageServerAuth,
 				certv1.UsageClientAuth,
 			},
 		},
 	}
-	if !beta {
-		expirationSeconds := int32(ipamdNodeCertValidity / time.Second)
-		request.Spec.ExpirationSeconds = &expirationSeconds
-	}
-	return request
 }
 
 func validateExistingIPAMDCSR(csr *certv1.CertificateSigningRequest, csrPEM []byte) error {

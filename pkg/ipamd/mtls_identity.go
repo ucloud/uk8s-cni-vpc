@@ -22,8 +22,7 @@ import (
 )
 
 const (
-	ipamdNodeCNPrefix  = "system:cni-vpc-ipamd:node:"
-	ipamdNodeURIPrefix = "spiffe://uk8s.ucloud.cn/cni-vpc/ipamd/node/"
+	ipamdNodeCNPrefix = "system:cni-vpc-ipamd:node:"
 )
 
 // ipamdNodeIdentityFromCert returns the node name encoded in an ipamd node

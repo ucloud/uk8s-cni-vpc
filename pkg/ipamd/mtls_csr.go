@@ -16,7 +16,6 @@ package ipamd
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -48,9 +47,6 @@ const (
 func requestMTLSMaterial(ctx context.Context, options mtlsOptions, nodeName string, nodeIP net.IP, client kubernetes.Interface) (*certReloader, error) {
 	if client == nil {
 		return nil, fmt.Errorf("kube client is required for ipamd CSR")
-	}
-	if material, err := newCertReloader(options, nodeName, nodeIP); err == nil {
-		return material, nil
 	}
 	var lastErr error
 	// The first attempt reuses a valid local key/CSR. If the matching CSR was
@@ -137,7 +133,7 @@ func localCSRMatchesNode(keyPEM, csrPEM []byte, nodeName string, nodeIP net.IP) 
 	if keyBlock == nil || csrBlock == nil || csrBlock.Type != "CERTIFICATE REQUEST" || nodeIP == nil {
 		return false
 	}
-	signer, err := parsePrivateKey(keyBlock.Bytes)
+	key, err := x509.ParsePKCS1PrivateKey(keyBlock.Bytes)
 	if err != nil {
 		return false
 	}
@@ -149,7 +145,7 @@ func localCSRMatchesNode(keyPEM, csrPEM []byte, nodeName string, nodeIP net.IP) 
 	if err != nil {
 		return false
 	}
-	keyPub, err := x509.MarshalPKIXPublicKey(signer.Public())
+	keyPub, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	if err != nil || !bytes.Equal(csrPub, keyPub) {
 		return false
 	}
@@ -171,22 +167,6 @@ func localCSRMatchesNode(keyPEM, csrPEM []byte, nodeName string, nodeIP net.IP) 
 	}
 	uri := request.URIs[0]
 	return uri.Scheme == "spiffe" && uri.Host == "uk8s.ucloud.cn" && uri.Path == "/cni-vpc/ipamd/node/"+nodeName
-}
-
-func parsePrivateKey(der []byte) (crypto.Signer, error) {
-	if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
-		return key, nil
-	}
-	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
-		if signer, ok := key.(crypto.Signer); ok {
-			return signer, nil
-		}
-		return nil, fmt.Errorf("PKCS#8 key does not implement crypto.Signer")
-	}
-	if key, err := x509.ParseECPrivateKey(der); err == nil {
-		return key, nil
-	}
-	return nil, fmt.Errorf("unsupported private key format")
 }
 
 func writeNodeFile(path string, data []byte, mode os.FileMode) error {

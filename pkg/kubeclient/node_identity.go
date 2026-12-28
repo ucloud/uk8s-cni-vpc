@@ -33,56 +33,36 @@ const (
 	IPAMDTLSNodeKubeconfigEnv = "IPAMD_TLS_NODE_KUBECONFIG"
 )
 
-var defaultNodeIdentityKubeconfigPaths = []string{
-	"/etc/kubernetes/kubelet-mini.kubeconfig",
-	"/etc/kubernetes/kubelet.kubeconfig",
-	"/var/lib/kubelet/kubeconfig",
-}
+const defaultNodeIdentityKubeconfigPath = "/etc/kubernetes/kubelet-mini.kubeconfig"
 
 // GetNodeIdentityClient returns a Kubernetes client authenticated as the
-// kubelet identity (system:node:<nodeName>) of this node. The shared
-// cnivpc.kubeconfig and the legacy admin kubelet.kubeconfig are rejected:
-// the CSR signer relies on the authenticated username to prove which node
-// submitted the request.
+// kubelet identity (system:node:<nodeName>) of this node. The CSR signer
+// relies on the authenticated username to prove which node submitted the
+// request, so shared/admin kubeconfigs are rejected.
 func GetNodeIdentityClient(nodeName string) (*kubernetes.Clientset, error) {
 	if nodeName == "" {
 		return nil, fmt.Errorf("node name is empty")
 	}
-	paths := defaultNodeIdentityKubeconfigPaths
+	path := defaultNodeIdentityKubeconfigPath
 	if override := strings.TrimSpace(os.Getenv(IPAMDTLSNodeKubeconfigEnv)); override != "" {
-		paths = []string{override}
+		path = override
 	}
-
-	var failures []string
-	for _, path := range paths {
-		if _, err := os.Stat(path); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
-			continue
-		}
-		if err := verifyNodeKubeconfigIdentity(path, nodeName); err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
-			continue
-		}
-		cfg, err := clientcmd.BuildConfigFromFlags("", path)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
-			continue
-		}
-		client, err := kubernetes.NewForConfig(cfg)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", path, err))
-			continue
-		}
-		ulog.Infof("Using node identity kubeconfig %s for node %q", path, nodeName)
-		return client, nil
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("stat node identity kubeconfig %s: %w", path, err)
 	}
-	if len(failures) == 0 {
-		return nil, fmt.Errorf("no node identity kubeconfig found for node %q", nodeName)
+	if err := verifyNodeKubeconfigIdentity(path, nodeName); err != nil {
+		return nil, fmt.Errorf("verify node identity kubeconfig %s: %w", path, err)
 	}
-	return nil, fmt.Errorf("no usable node identity kubeconfig for node %q: %s", nodeName, strings.Join(failures, "; "))
+	cfg, err := clientcmd.BuildConfigFromFlags("", path)
+	if err != nil {
+		return nil, fmt.Errorf("load node identity kubeconfig %s: %w", path, err)
+	}
+	client, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("create node identity client: %w", err)
+	}
+	ulog.Infof("Using node identity kubeconfig %s for node %q", path, nodeName)
+	return client, nil
 }
 
 func verifyNodeKubeconfigIdentity(path, nodeName string) error {
