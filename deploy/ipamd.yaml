@@ -107,6 +107,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: IPAMD_TLS_SECRET_DIR
+              value: "/etc/cni-vpc/tls"
           volumeMounts:
             - name: user-config
               mountPath: /etc/uk8s/
@@ -124,8 +126,17 @@ spec:
             - name: var-run-ns
               mountPath: /var/run/netns/
               mountPropagation: "Bidirectional"
-            - name: host-data
-              mountPath: /etc/kubernetes
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls/ipamd-ca.crt
+              subPathExpr: ipamd-ca.crt
+              readOnly: true
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls/ipamd.crt
+              subPathExpr: $(KUBE_NODE_NAME).crt
+              readOnly: true
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls/ipamd.key
+              subPathExpr: $(KUBE_NODE_NAME).key
               readOnly: true
       volumes:
         - name: host-run
@@ -151,9 +162,10 @@ spec:
         - name: user-config
           configMap:
             name: uk8sconfig
-        - name: host-data
-          hostPath:
-            path: /etc/kubernetes
+        - name: ipamd-tls
+          secret:
+            secretName: cni-vpc-ipamd-tls
+            defaultMode: 0400
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition

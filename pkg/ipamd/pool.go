@@ -29,7 +29,7 @@ import (
 	"github.com/ucloud/uk8s-cni-vpc/pkg/ulog"
 	"github.com/ucloud/uk8s-cni-vpc/rpc"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/credentials"
 	v1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -613,37 +613,58 @@ func (s *ipamServer) borrowIP(req *rpc.AddPodNetworkRequest) (*rpc.PodNetwork, e
 		return ipamds[i].Status.Current > ipamds[j].Status.Current
 	})
 
-	for _, ipamd := range ipamds {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		conn, err := grpc.DialContext(ctx, ipamd.Spec.Addr,
-			grpc.WithTransportCredentials(insecure.NewCredentials()))
+	for i := range ipamds {
+		pn, err := s.borrowIPFromPeer(ipamds[i], req)
 		if err != nil {
-			ulog.Errorf("Dial ipamd %q error: %v", ipamd.Name, err)
+			ulog.Errorf("Borrow from ipamd %q error: %v", ipamds[i].Name, err)
 			continue
 		}
-		defer conn.Close()
-
-		cli := rpc.NewCNIIpamClient(conn)
-		resp, err := cli.BorrowIP(ctx, &rpc.BorrowIPRequest{
-			SubnetID:   req.SubnetID,
-			MacAddress: req.MacAddress,
-		})
-		if err != nil {
-			ulog.Errorf("Borrow from ipamd %q error: %v", ipamd.Name, err)
-			continue
-		}
-		if resp.IP == nil {
-			ulog.Errorf("Borrow from ipamd %q error: empty result", ipamd.Name)
-			continue
-		}
-		pn := resp.IP
 		pn.Recycled = false // Ensure getPodIp runs GARP on the borrower.
-		ulog.Infof("Borrowed ip %q from ipamd %q", pn.VPCIP, ipamd.Name)
+		ulog.Infof("Borrowed ip %q from ipamd %q", pn.VPCIP, ipamds[i].Name)
 		return pn, nil
 	}
 
 	return nil, errors.New("failed to borrow ip from other ipamd")
+}
+
+func (s *ipamServer) borrowIPFromPeer(target *ipamdv1beta1.Ipamd, req *rpc.AddPodNetworkRequest) (*rpc.PodNetwork, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if s.tlsMaterial == nil {
+		return nil, errors.New("ipamd TLS material is not initialized")
+	}
+	serverName := target.Spec.Node
+	if serverName == "" {
+		return nil, fmt.Errorf("ipamd %q has empty node name", target.Name)
+	}
+	clientTLSConfig, err := s.tlsMaterial.ClientTLSConfig(serverName)
+	if err != nil {
+		return nil, fmt.Errorf("build client TLS config for ipamd %q: %v", target.Name, err)
+	}
+	conn, err := grpc.DialContext(
+		ctx,
+		target.Spec.Addr,
+		grpc.WithTransportCredentials(credentials.NewTLS(clientTLSConfig)),
+		grpc.WithBlock(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("dial ipamd %q: %w", target.Name, err)
+	}
+	defer conn.Close()
+
+	cli := rpc.NewCNIIpamClient(conn)
+	resp, err := cli.BorrowIP(ctx, &rpc.BorrowIPRequest{
+		SubnetID:   req.SubnetID,
+		MacAddress: req.MacAddress,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("borrow from ipamd %q: %w", target.Name, err)
+	}
+	if resp.IP == nil {
+		return nil, fmt.Errorf("borrow from ipamd %q: empty result", target.Name)
+	}
+	return resp.IP, nil
 }
 
 func (s *ipamServer) lendIP(req *rpc.BorrowIPRequest) (*rpc.PodNetwork, error) {
