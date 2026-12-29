@@ -28,11 +28,15 @@ import (
 )
 
 const (
-	// IPAMDTLSSecretDirEnv points to the Secret directory containing the CA
-	// certificate and this node's certificate/private key.
+	// IPAMDTLSSecretDirEnv points to the directory containing the CA
+	// certificate and this node's certificate/private key. The DaemonSet mounts
+	// the individual Secret keys at fixed paths via subPathExpr: ipamd-ca.crt,
+	// ipamd.crt (from <nodeName>.crt) and ipamd.key (from <nodeName>.key).
 	IPAMDTLSSecretDirEnv = "IPAMD_TLS_SECRET_DIR"
 
 	ipamdtlsCACertFileName = "ipamd-ca.crt"
+	ipamdtlsCertFileName   = "ipamd.crt"
+	ipamdtlsKeyFileName    = "ipamd.key"
 
 	DefaultIPAMDTLSSecretDir = "/etc/cni-vpc/tls"
 )
@@ -53,9 +57,26 @@ func mtlsOptionsFromEnv(nodeName string) (mtlsOptions, error) {
 	}
 	return mtlsOptions{
 		CAFile:   filepath.Join(secretDir, ipamdtlsCACertFileName),
-		CertFile: filepath.Join(secretDir, nodeName+".crt"),
-		KeyFile:  filepath.Join(secretDir, nodeName+".key"),
+		CertFile: filepath.Join(secretDir, ipamdtlsCertFileName),
+		KeyFile:  filepath.Join(secretDir, ipamdtlsKeyFileName),
 	}, nil
+}
+
+// resolveMTLSFiles keeps compatibility with DaemonSets that still mount the
+// whole Secret directory, where the node files are named <nodeName>.crt/.key
+// instead of the fixed subPathExpr mount paths.
+func resolveMTLSFiles(options mtlsOptions, nodeName string) mtlsOptions {
+	if _, err := os.Stat(options.CertFile); err == nil {
+		return options
+	}
+	legacy := options
+	dir := filepath.Dir(options.CertFile)
+	legacy.CertFile = filepath.Join(dir, nodeName+".crt")
+	legacy.KeyFile = filepath.Join(dir, nodeName+".key")
+	if _, err := os.Stat(legacy.CertFile); err == nil {
+		return legacy
+	}
+	return options
 }
 
 func validateNodeNameForSecretPath(nodeName string) error {
@@ -90,6 +111,7 @@ type certReloader struct {
 }
 
 func newCertReloader(options mtlsOptions, nodeName string, nodeIP net.IP) (*certReloader, error) {
+	options = resolveMTLSFiles(options, nodeName)
 	now := time.Now
 	material, stamp, err := loadMTLSMaterial(options, nodeName, nodeIP, now())
 	if err != nil {

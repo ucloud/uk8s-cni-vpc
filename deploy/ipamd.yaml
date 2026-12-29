@@ -127,7 +127,16 @@ spec:
               mountPath: /var/run/netns/
               mountPropagation: "Bidirectional"
             - name: ipamd-tls
-              mountPath: /etc/cni-vpc/tls
+              mountPath: /etc/cni-vpc/tls/ipamd-ca.crt
+              subPathExpr: ipamd-ca.crt
+              readOnly: true
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls/ipamd.crt
+              subPathExpr: $(KUBE_NODE_NAME).crt
+              readOnly: true
+            - name: ipamd-tls
+              mountPath: /etc/cni-vpc/tls/ipamd.key
+              subPathExpr: $(KUBE_NODE_NAME).key
               readOnly: true
       volumes:
         - name: host-run
